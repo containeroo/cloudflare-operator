@@ -3,7 +3,7 @@ module github.com/containeroo/cloudflare-operator
 go 1.27.4
 
 require (
-	github.com/cloudflare/cloudflare-go/v7 v7.15.0
+	github.com/cloudflare/cloudflare-go/v7 v7.16.0
 	github.com/fluxcd/pkg/runtime v0.124.0
 	github.com/itchyny/gojq v0.12.20
 	github.com/onsi/ginkgo/v2 v2.35.0
