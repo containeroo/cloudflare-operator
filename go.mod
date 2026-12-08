@@ -1,6 +1,6 @@
 module github.com/containeroo/cloudflare-operator
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/cloudflare/cloudflare-go/v7 v7.16.0
