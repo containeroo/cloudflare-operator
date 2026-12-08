@@ -22,6 +22,14 @@ import (
 
 // ZoneSpec defines the desired state of Zone
 type ZoneSpec struct {
+	// AllowedNamespaces lists namespaces permitted to manage DNS records in this zone. "*" permits all.
+	// Omission preserves cluster-wide access unless the operator requires an explicit policy.
+	// +kubebuilder:validation:MinItems=1
+	// +optional
+	AllowedNamespaces []string `json:"allowedNamespaces,omitempty"`
+	// CloudflareAccountID disambiguates equally named zones visible to one API token.
+	// +optional
+	CloudflareAccountID string `json:"cloudflareAccountID,omitempty"`
 	// Name of the zone
 	Name string `json:"name"`
 	// Reference to the Account used for this zone. When omitted, the operator

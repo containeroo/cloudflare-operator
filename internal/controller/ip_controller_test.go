@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/fluxcd/pkg/runtime/conditions"
 	. "github.com/onsi/gomega"
@@ -36,7 +38,7 @@ import (
 )
 
 func TestIPReconciler_reconcileIP(t *testing.T) {
-	var requestHeader, requestAuthHeader string
+	var requestHeader, requestAuthHeader, unapprovedHeader string
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/plain", func(w http.ResponseWriter, r *http.Request) {
@@ -51,23 +53,29 @@ func TestIPReconciler_reconcileIP(t *testing.T) {
 	mux.HandleFunc("/header", func(w http.ResponseWriter, r *http.Request) {
 		requestHeader = r.Header.Get("X-Test")
 		requestAuthHeader = r.Header.Get("X-Auth-Test")
+		unapprovedHeader = r.Header.Get("X-Unapproved")
 		_, _ = w.Write([]byte(testIPv4Address))
 	})
 
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
+	tlsServer := httptest.NewTLSServer(mux)
+	t.Cleanup(tlsServer.Close)
 
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      testSecretName,
-			Namespace: testDefaultNamespace,
+			Name:        testSecretName,
+			Namespace:   testDefaultNamespace,
+			Annotations: map[string]string{sourceURLAnnotation: tlsServer.URL + "/header", sourceHeadersAnnotation: "X-Auth-Test"},
 		},
 		Data: map[string][]byte{
-			"X-Auth-Test": []byte("auth-test"),
+			"X-Auth-Test":  []byte("auth-test"),
+			"X-Unapproved": []byte("private"),
 		},
 	}
 
 	r := &IPReconciler{
+		transport: tlsServer.Client().Transport,
 		Client: fake.NewClientBuilder().
 			WithScheme(newTestScheme()).
 			WithObjects(secret).
@@ -102,7 +110,7 @@ func TestIPReconciler_reconcileIP(t *testing.T) {
 		_ = r.reconcileIP(context.TODO(), ip)
 
 		g.Expect(ip.Status.Conditions).To(conditions.MatchConditions([]metav1.Condition{
-			*conditions.FalseCondition(cloudflareoperatoriov1.ConditionTypeReady, cloudflareoperatoriov1.ConditionReasonFailed, "ip from source %s/invalid is invalid: invalid", server.URL),
+			*conditions.FalseCondition(cloudflareoperatoriov1.ConditionTypeReady, cloudflareoperatoriov1.ConditionReasonFailed, "IP source response does not contain a valid IP address"),
 		}))
 	})
 
@@ -116,7 +124,7 @@ func TestIPReconciler_reconcileIP(t *testing.T) {
 		_ = r.reconcileIP(context.TODO(), ip)
 
 		g.Expect(ip.Status.Conditions).To(conditions.MatchConditions([]metav1.Condition{
-			*conditions.FalseCondition(cloudflareoperatoriov1.ConditionTypeReady, cloudflareoperatoriov1.ConditionReasonFailed, `IP source URL "/plain" must be an absolute http or https URL`),
+			*conditions.FalseCondition(cloudflareoperatoriov1.ConditionTypeReady, cloudflareoperatoriov1.ConditionReasonFailed, "IP source URL must be an absolute http or https URL"),
 		}))
 	})
 
@@ -181,7 +189,7 @@ func TestIPReconciler_reconcileIP(t *testing.T) {
 		g := NewWithT(t)
 		ip := &cloudflareoperatoriov1.IP{Spec: cloudflareoperatoriov1.IPSpec{Type: testIPTypeDynamic}}
 		ip.Spec.IPSources = []cloudflareoperatoriov1.IPSpecIPSources{{
-			URL: server.URL + "/header",
+			URL: tlsServer.URL + "/header",
 			RequestHeadersSecretRef: corev1.SecretReference{
 				Name:      testSecretName,
 				Namespace: testDefaultNamespace,
@@ -197,6 +205,7 @@ func TestIPReconciler_reconcileIP(t *testing.T) {
 		g.Expect(ip.Status.Address).To(Equal(testIPv4Address))
 		g.Expect(ip.Spec.Address).To(BeEmpty())
 		g.Expect(requestAuthHeader).To(Equal("auth-test"))
+		g.Expect(unapprovedHeader).To(BeEmpty())
 	})
 
 	t.Run("reconcile static ip", func(t *testing.T) {
@@ -238,5 +247,50 @@ func TestIPReconciler_reconcileIP(t *testing.T) {
 		g.Expect(ip.Status.Conditions).To(conditions.MatchConditions([]metav1.Condition{
 			*conditions.FalseCondition(cloudflareoperatoriov1.ConditionTypeReady, cloudflareoperatoriov1.ConditionReasonFailed, "IP address \"invalid\" is not valid"),
 		}))
+	})
+}
+
+func TestIPSourceAuthorizationAndLimits(t *testing.T) {
+	var followed bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/redirect", func(w http.ResponseWriter, req *http.Request) { http.Redirect(w, req, "/private", http.StatusFound) })
+	mux.HandleFunc("/private", func(http.ResponseWriter, *http.Request) { followed = true })
+	mux.HandleFunc("/large", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, strings.Repeat("s", maxIPSourceBytes+1))
+	})
+	mux.HandleFunc("/invalid", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, "private-response") })
+	server := httptest.NewTLSServer(mux)
+	t.Cleanup(server.Close)
+	ref := corev1.SecretReference{Namespace: testDefaultNamespace, Name: testSecretName}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: ref.Name, Namespace: ref.Namespace,
+		Annotations: map[string]string{sourceURLAnnotation: server.URL + "/redirect", sourceHeadersAnnotation: "X-Auth"},
+	}, Data: map[string][]byte{"X-Auth": []byte("private")}}
+	r := &IPReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(secret).Build(), transport: server.Client().Transport}
+	for _, tc := range []struct {
+		name   string
+		source cloudflareoperatoriov1.IPSpecIPSources
+		want   string
+	}{
+		{"unapproved URL", cloudflareoperatoriov1.IPSpecIPSources{URL: server.URL + "/private", RequestHeadersSecretRef: ref}, "does not authorize"},
+		{"no unverified TLS", cloudflareoperatoriov1.IPSpecIPSources{URL: server.URL + "/redirect", RequestHeadersSecretRef: ref, InsecureSkipVerify: true}, "verified HTTPS"},
+		{"no redirects", cloudflareoperatoriov1.IPSpecIPSources{URL: server.URL + "/redirect", RequestHeadersSecretRef: ref}, "HTTP 302"},
+		{"bounded response", cloudflareoperatoriov1.IPSpecIPSources{URL: server.URL + "/large"}, "exceeds"},
+		{"redacted response", cloudflareoperatoriov1.IPSpecIPSources{URL: server.URL + "/invalid?token=private-query"}, "valid IP"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := r.getIPSource(t.Context(), tc.source)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "private") || followed {
+				t.Fatalf("got %v, contacted private destination: %v", err, followed)
+			}
+		})
+	}
+	t.Run("jq cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+		_, err := extractIPAddress(ctx, []byte("null"), cloudflareoperatoriov1.IPSpecIPSources{ResponseJQFilter: "repeat(.) | select(false)"})
+		if err == nil || ctx.Err() == nil {
+			t.Fatalf("unbounded jq expression returned %v", err)
+		}
 	})
 }

@@ -3,7 +3,7 @@
 # To re-generate a bundle for another specific version without changing the standard setup, you can:
 # - use the VERSION as arg of the bundle target (e.g make bundle VERSION=0.0.2)
 # - use environment variables to overwrite this value (e.g export VERSION=0.0.2)
-VERSION ?= 1.10.7
+VERSION ?= 1.11.0
 
 # CHANNELS define the bundle channels used in the bundle.
 # Add a new line here if you would like to change its default config. (E.g CHANNELS = "candidate,fast,stable")
@@ -51,7 +51,7 @@ endif
 OPERATOR_SDK_VERSION ?= v1.42.3
 
 # Image URL to use all building/pushing image targets
-IMG ?= controller:latest
+IMG ?= $(IMAGE_TAG_BASE):v$(VERSION)
 
 ## Location to install dependencies to
 LOCALBIN ?= $(shell pwd)/bin
@@ -70,8 +70,8 @@ KUSTOMIZE_VERSION ?= v5.7.1
 CONTROLLER_TOOLS_VERSION ?= v0.23.0
 
 UNAME := $(shell uname -s | tr '[:upper:]' '[:lower:]')
-KIND_BINARY := kind-$(UNAME)-amd64
-KIND = $(LOCALBIN)/kind
+KIND_BINARY := kind-$(UNAME)-$(shell go env GOHOSTARCH)
+KIND ?= $(or $(shell command -v kind),$(LOCALBIN)/kind)
 KIND_VERSION ?= 0.33.0
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
@@ -89,8 +89,7 @@ CONTAINER_TOOL ?= docker
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.
 # Options are set to exit when a recipe line exits non-zero or a piped command fails.
-SHELL = /usr/bin/env bash -o pipefail
-.SHELLFLAGS = -ec
+SHELL = /usr/bin/env bash -e -o pipefail
 
 .PHONY: all
 all: build
@@ -132,7 +131,7 @@ vet: ## Run go vet against code.
 
 .PHONY: test
 test: manifests generate fmt vet ## Run tests.
-	go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+	go test ./... -coverprofile cover.out
 
 # Utilize Kind or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
 # Admission and informer tests use a local API server, without Cloudflare credentials.
@@ -145,11 +144,13 @@ $(ENVTEST): | $(LOCALBIN)
 
 .PHONY: test-integration
 test-integration: manifests generate $(ENVTEST) ## Test CRD admission and controller events against a local API server.
-	CF_API_TOKEN= CF_ZONE_ID= KUBEBUILDER_ASSETS="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) -p path)" go test ./internal/controller -run '^TestAdmissionAndFinalization$$' -count=1 -timeout=90s
+	assets="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) -p path)" && \
+	test -x "$$assets/kube-apiserver" && test -x "$$assets/etcd" && \
+	KUBEBUILDER_ASSETS="$$assets" go test ./internal/controller -run '^TestAdmissionAndFinalization$$' -count=1 -timeout=90s
 
-.PHONY: test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up.
-test-e2e: $(KIND)
-	PATH="$(LOCALBIN):$$PATH" USE_EXISTING_CLUSTER=true go test ./test/e2e/ -v -ginkgo.v
+.PHONY: test-e2e
+test-e2e: $(KIND) ## Run the isolated Kind end-to-end suite.
+	KIND="$(KIND)" go test -tags=e2e ./test/e2e -count=1 -timeout=25m -v
 
 .PHONY: kind
 kind: $(KIND) ## Create a Kind cluster.
@@ -157,11 +158,10 @@ kind: $(KIND) ## Create a Kind cluster.
 	@$(KIND) create cluster --name cloudflare-operator-test --wait 60s
 	@kubectl cluster-info
 
-.PHONY: kind
-$(KIND): $(LOCALBIN)
+$(LOCALBIN)/kind: | $(LOCALBIN)
 	@if [ ! -f $(KIND) ]; then \
 		echo "Downloading Kind v$(KIND_VERSION) for $(UNAME)..."; \
-		curl -L -o $(KIND) https://github.com/kubernetes-sigs/kind/releases/download/v$(KIND_VERSION)/$(KIND_BINARY); \
+		curl -fsSL -o $(KIND) https://github.com/kubernetes-sigs/kind/releases/download/v$(KIND_VERSION)/$(KIND_BINARY); \
 		chmod +x $(KIND); \
 		echo "Kind v$(KIND_VERSION) installed at $(KIND)."; \
 	fi
@@ -216,13 +216,9 @@ docker-push: ## Push docker image with the manager.
 PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 .PHONY: docker-buildx
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
-	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
-	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
-	- $(CONTAINER_TOOL) buildx create --name project-v3-builder
-	$(CONTAINER_TOOL) buildx use project-v3-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm project-v3-builder
-	rm Dockerfile.cross
+	builder="$$($(CONTAINER_TOOL) buildx create --driver docker-container)"; \
+	trap '$(CONTAINER_TOOL) buildx rm "$$builder"' EXIT; \
+	$(CONTAINER_TOOL) buildx build --builder "$$builder" --push --platform=$(PLATFORMS) --tag $(IMG) .
 
 ##@ Deployment
 
@@ -239,13 +235,15 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 	$(KUSTOMIZE) build config/crd | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
 
 .PHONY: deploy
-deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
-	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
-	$(KUSTOMIZE) build config/default | $(KUBECTL) apply -f -
+deploy: kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
+	work="$$(mktemp -d)"; trap 'rm -rf "$$work"' EXIT; \
+	cp -R config "$$work/config"; \
+	(cd "$$work/config/manager" && "$(KUSTOMIZE)" edit set image "controller=$(IMG)"); \
+	$(KUSTOMIZE) build "$$work/config/default" | $(KUBECTL) apply -f -
 
 .PHONY: undeploy
-undeploy: ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
-	$(KUSTOMIZE) build config/default | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
+undeploy: kustomize ## Remove the controller and its runtime resources, retaining CRDs and the namespace.
+	$(KUSTOMIZE) build config/undeploy | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
 
 ##@ Build Dependencies
 
@@ -343,14 +341,10 @@ catalog-push: ## Push a catalog image.
 	$(MAKE) docker-push IMG=$(CATALOG_IMG)
 
 .PHONY: crd
-crd: generate ## Generate CRD to file
+crd: manifests kustomize ## Generate the release CRD bundle from the API definitions.
 	$(KUSTOMIZE) build config/crd > ./crds.yaml
 
 # Generate API reference documentation
 .PHONY: api-docs
 api-docs: crd-ref-docs
 	$(CRD_REF_DOCS) --source-path=./api/v1 --config=./hack/api-docs/config.yaml --renderer=markdown --templates-dir=./hack/api-docs/template/markdown --output-path=./api-ref.md
-
-.PHONY: clean-test-dns-records
-clean-test-dns-records: ## Clean up any DNS records created during e2e tests
-	bash ./hack/clean-test-dns-records.sh

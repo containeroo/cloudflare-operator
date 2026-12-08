@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloudflare-fixture
+  namespace: cloudflare-operator-system
+spec:
+  selector:
+    app: cloudflare-fixture
+  ports:
+    - name: http
+      port: 8080

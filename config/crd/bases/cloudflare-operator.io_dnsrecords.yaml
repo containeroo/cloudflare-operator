@@ -110,17 +110,20 @@ spec:
                 minimum: 0
                 type: integer
               proxied:
-                default: true
-                description: Whether the record is receiving the performance and security
-                  benefits of Cloudflare
+                description: |-
+                  Whether the record is receiving the performance and security benefits of Cloudflare
+                  Defaults to true for A, AAAA and CNAME. Other types are DNS-only.
                 type: boolean
               ttl:
                 default: 1
-                description: Time to live, in seconds, of the DNS record. Must be
-                  between 60 and 86400, or 1 for "automatic" (e.g. 3600)
+                description: Time to live, in seconds, of the DNS record. Use 1 for
+                  automatic, or 60–86400 (30–86400 on Enterprise zones).
                 maximum: 86400
                 minimum: 1
                 type: integer
+                x-kubernetes-validations:
+                - message: TTL must be automatic (1) or at least 30 seconds
+                  rule: self == 1 || self >= 30
               type:
                 default: A
                 description: DNS record type
@@ -128,6 +131,16 @@ spec:
             required:
             - name
             type: object
+            x-kubernetes-validations:
+            - message: only A, AAAA and CNAME records can be proxied
+              optionalOldSelf: true
+              rule: '!has(self.proxied) || !self.proxied || !has(self.type) || self.type
+                in [''A'',''AAAA'',''CNAME''] || (oldSelf.hasValue() && has(oldSelf.value().proxied)
+                && oldSelf.value().proxied && has(oldSelf.value().type) && oldSelf.value().type
+                == self.type)'
+            - message: proxied records require automatic TTL (1)
+              rule: '!has(self.ttl) || self.ttl == 1 || (has(self.proxied) && !self.proxied)
+                || (has(self.type) && !(self.type in [''A'',''AAAA'',''CNAME'']))'
           status:
             description: DNSRecordStatus defines the observed state of DNSRecord
             properties:
@@ -192,6 +205,34 @@ spec:
                   - type
                   type: object
                 type: array
+              pending:
+                description: Pending identifies the destination before creating a
+                  record with this object's UID as its temporary comment.
+                properties:
+                  accountName:
+                    type: string
+                  recordID:
+                    type: string
+                  zoneID:
+                    type: string
+                required:
+                - accountName
+                - zoneID
+                type: object
+              previous:
+                description: Previous is retained until the replacement is synced
+                  and the former record is deleted.
+                properties:
+                  accountName:
+                    type: string
+                  recordID:
+                    type: string
+                  zoneID:
+                    type: string
+                required:
+                - accountName
+                - zoneID
+                type: object
               recordID:
                 description: Cloudflare DNS record ID
                 type: string

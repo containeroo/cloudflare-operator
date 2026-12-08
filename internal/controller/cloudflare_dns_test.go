@@ -47,7 +47,7 @@ func TestNewCloudflareClientUsesProductionEnvironment(t *testing.T) {
 	})}
 
 	client := newCloudflareClient("token", option.WithHTTPClient(httpClient))
-	zoneID, err := cloudflareZoneIDByName(context.Background(), client, "example.com")
+	zoneID, err := cloudflareZoneIDByName(context.Background(), client, "example.com", "")
 
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(zoneID).To(Equal("zone-id"))
@@ -65,7 +65,7 @@ func TestNewCloudflareClientUsesRequestTimeout(t *testing.T) {
 	})}
 
 	client := newCloudflareClient("token", option.WithHTTPClient(httpClient))
-	zoneID, err := cloudflareZoneIDByName(context.Background(), client, "example.com")
+	zoneID, err := cloudflareZoneIDByName(context.Background(), client, "example.com", "")
 
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(zoneID).To(Equal("zone-id"))
@@ -84,7 +84,7 @@ func TestNewCloudflareClientUsesBaseURLEnvironment(t *testing.T) {
 	})}
 
 	client := newCloudflareClient("token", option.WithHTTPClient(httpClient))
-	zoneID, err := cloudflareZoneIDByName(context.Background(), client, "example.com")
+	zoneID, err := cloudflareZoneIDByName(context.Background(), client, "example.com", "")
 
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(zoneID).To(Equal("zone-id"))

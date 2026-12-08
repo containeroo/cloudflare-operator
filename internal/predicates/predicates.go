@@ -17,8 +17,10 @@ limitations under the License.
 package predicates
 
 import (
-	"reflect"
-	"slices"
+	"maps"
+	"strings"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	cloudflareoperatoriov1 "github.com/containeroo/cloudflare-operator/api/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -27,159 +29,57 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-// DNSFromIngressPredicate detects if an Ingress object has the required annotations,
-// has changed annoations or has changed hosts.
-type DNSFromIngressPredicate struct {
-	predicate.Funcs
+// DNSHostPredicate watches changes to the DNS configuration of an Ingress or Gateway route.
+type DNSHostPredicate struct{ predicate.Funcs }
+
+func hasRequiredDNSAnnotations(a map[string]string) bool {
+	return a["cloudflare-operator.io/content"] != "" || a["cloudflare-operator.io/ip-ref"] != ""
 }
 
-func hasRequiredDNSAnnotations(annotations map[string]string) bool {
-	if annotations == nil {
-		return false
-	}
-	return annotations["cloudflare-operator.io/content"] != "" || annotations["cloudflare-operator.io/ip-ref"] != ""
-}
-
-func (DNSFromIngressPredicate) Create(e event.CreateEvent) bool {
+func (DNSHostPredicate) Create(e event.CreateEvent) bool {
 	return hasRequiredDNSAnnotations(e.Object.GetAnnotations())
 }
 
-func (DNSFromIngressPredicate) Update(e event.UpdateEvent) bool {
-	oldAnnotations := e.ObjectOld.GetAnnotations()
-	newAnnotations := e.ObjectNew.GetAnnotations()
-
-	oldObjectHadRequiredAnnotations := hasRequiredDNSAnnotations(oldAnnotations)
-	newObjectHasRequiredAnnotations := hasRequiredDNSAnnotations(newAnnotations)
-
-	oldObj := e.ObjectOld.(*networkingv1.Ingress)
-	newObj := e.ObjectNew.(*networkingv1.Ingress)
-
-	annotationsChanged := !reflect.DeepEqual(oldAnnotations, newAnnotations)
-	oldHosts := make([]string, 0, len(oldObj.Spec.Rules))
-	for _, rule := range oldObj.Spec.Rules {
-		oldHosts = append(oldHosts, rule.Host)
+func (DNSHostPredicate) Update(e event.UpdateEvent) bool {
+	old, next := e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()
+	if !hasRequiredDNSAnnotations(next) {
+		return hasRequiredDNSAnnotations(old)
 	}
-	newHosts := make([]string, 0, len(newObj.Spec.Rules))
-	for _, rule := range newObj.Spec.Rules {
-		newHosts = append(newHosts, rule.Host)
+	for _, key := range [...]string{"content", "ip-ref", "account-ref", "proxied", "ttl", "type", "interval", "comment"} {
+		if old["cloudflare-operator.io/"+key] != next["cloudflare-operator.io/"+key] {
+			return true
+		}
 	}
-
-	slices.Sort(oldHosts)
-	slices.Sort(newHosts)
-
-	hostsChanged := !reflect.DeepEqual(oldHosts, newHosts)
-
-	return (newObjectHasRequiredAnnotations && (annotationsChanged || hostsChanged)) || (oldObjectHadRequiredAnnotations && !newObjectHasRequiredAnnotations)
+	return !maps.Equal(Hostnames(e.ObjectOld), Hostnames(e.ObjectNew))
 }
 
-func (DNSFromIngressPredicate) Delete(e event.DeleteEvent) bool {
-	return false
-}
+func (DNSHostPredicate) Delete(event.DeleteEvent) bool { return false }
 
-// DNSFromHTTPRoutePredicate detects if an HTTPRoute object has the required annotations,
-// has changed annotations or has changed hostnames.
-type DNSFromHTTPRoutePredicate struct {
-	predicate.Funcs
-}
-
-func (DNSFromHTTPRoutePredicate) Create(e event.CreateEvent) bool {
-	return hasRequiredDNSAnnotations(e.Object.GetAnnotations())
-}
-
-func (DNSFromHTTPRoutePredicate) Update(e event.UpdateEvent) bool {
-	oldAnnotations := e.ObjectOld.GetAnnotations()
-	newAnnotations := e.ObjectNew.GetAnnotations()
-
-	oldObjectHadRequiredAnnotations := hasRequiredDNSAnnotations(oldAnnotations)
-	newObjectHasRequiredAnnotations := hasRequiredDNSAnnotations(newAnnotations)
-
-	oldObj := e.ObjectOld.(*gatewayv1.HTTPRoute)
-	newObj := e.ObjectNew.(*gatewayv1.HTTPRoute)
-
-	annotationsChanged := !reflect.DeepEqual(oldAnnotations, newAnnotations)
-	hostsChanged := gatewayHostnamesChanged(oldObj.Spec.Hostnames, newObj.Spec.Hostnames)
-
-	return (newObjectHasRequiredAnnotations && (annotationsChanged || hostsChanged)) || (oldObjectHadRequiredAnnotations && !newObjectHasRequiredAnnotations)
-}
-
-func (DNSFromHTTPRoutePredicate) Delete(e event.DeleteEvent) bool {
-	return false
-}
-
-// DNSFromTLSRoutePredicate detects if a TLSRoute object has the required annotations,
-// has changed annotations or has changed hostnames.
-type DNSFromTLSRoutePredicate struct {
-	predicate.Funcs
-}
-
-func (DNSFromTLSRoutePredicate) Create(e event.CreateEvent) bool {
-	return hasRequiredDNSAnnotations(e.Object.GetAnnotations())
-}
-
-func (DNSFromTLSRoutePredicate) Update(e event.UpdateEvent) bool {
-	oldAnnotations := e.ObjectOld.GetAnnotations()
-	newAnnotations := e.ObjectNew.GetAnnotations()
-
-	oldObjectHadRequiredAnnotations := hasRequiredDNSAnnotations(oldAnnotations)
-	newObjectHasRequiredAnnotations := hasRequiredDNSAnnotations(newAnnotations)
-
-	oldObj := e.ObjectOld.(*gatewayv1.TLSRoute)
-	newObj := e.ObjectNew.(*gatewayv1.TLSRoute)
-
-	annotationsChanged := !reflect.DeepEqual(oldAnnotations, newAnnotations)
-	hostsChanged := gatewayHostnamesChanged(oldObj.Spec.Hostnames, newObj.Spec.Hostnames)
-
-	return (newObjectHasRequiredAnnotations && (annotationsChanged || hostsChanged)) || (oldObjectHadRequiredAnnotations && !newObjectHasRequiredAnnotations)
-}
-
-func (DNSFromTLSRoutePredicate) Delete(e event.DeleteEvent) bool {
-	return false
-}
-
-// DNSFromGRPCRoutePredicate detects if a GRPCRoute object has the required annotations,
-// has changed annotations or has changed hostnames.
-type DNSFromGRPCRoutePredicate struct {
-	predicate.Funcs
-}
-
-func (DNSFromGRPCRoutePredicate) Create(e event.CreateEvent) bool {
-	return hasRequiredDNSAnnotations(e.Object.GetAnnotations())
-}
-
-func (DNSFromGRPCRoutePredicate) Update(e event.UpdateEvent) bool {
-	oldAnnotations := e.ObjectOld.GetAnnotations()
-	newAnnotations := e.ObjectNew.GetAnnotations()
-
-	oldObjectHadRequiredAnnotations := hasRequiredDNSAnnotations(oldAnnotations)
-	newObjectHasRequiredAnnotations := hasRequiredDNSAnnotations(newAnnotations)
-
-	oldObj := e.ObjectOld.(*gatewayv1.GRPCRoute)
-	newObj := e.ObjectNew.(*gatewayv1.GRPCRoute)
-
-	annotationsChanged := !reflect.DeepEqual(oldAnnotations, newAnnotations)
-	hostsChanged := gatewayHostnamesChanged(oldObj.Spec.Hostnames, newObj.Spec.Hostnames)
-
-	return (newObjectHasRequiredAnnotations && (annotationsChanged || hostsChanged)) || (oldObjectHadRequiredAnnotations && !newObjectHasRequiredAnnotations)
-}
-
-func (DNSFromGRPCRoutePredicate) Delete(e event.DeleteEvent) bool {
-	return false
-}
-
-func gatewayHostnamesChanged(oldHostnames, newHostnames []gatewayv1.Hostname) bool {
-	oldHosts := make([]string, 0, len(oldHostnames))
-	for _, hostname := range oldHostnames {
-		oldHosts = append(oldHosts, string(hostname))
+// Hostnames returns the distinct DNS names requested by a supported owner.
+func Hostnames(o client.Object) map[string]struct{} {
+	hosts := make(map[string]struct{})
+	add := func(host string) {
+		if host = strings.ToLower(strings.TrimSuffix(host, ".")); host != "" {
+			hosts[host] = struct{}{}
+		}
 	}
-	newHosts := make([]string, 0, len(newHostnames))
-	for _, hostname := range newHostnames {
-		newHosts = append(newHosts, string(hostname))
+	var names []gatewayv1.Hostname
+	switch owner := o.(type) {
+	case *networkingv1.Ingress:
+		for _, rule := range owner.Spec.Rules {
+			add(rule.Host)
+		}
+	case *gatewayv1.HTTPRoute:
+		names = owner.Spec.Hostnames
+	case *gatewayv1.TLSRoute:
+		names = owner.Spec.Hostnames
+	case *gatewayv1.GRPCRoute:
+		names = owner.Spec.Hostnames
 	}
-
-	slices.Sort(oldHosts)
-	slices.Sort(newHosts)
-
-	return !reflect.DeepEqual(oldHosts, newHosts)
+	for _, name := range names {
+		add(string(name))
+	}
+	return hosts
 }
 
 // IPAddressChangedPredicate detects if an Ingress object has a change in the IP address.

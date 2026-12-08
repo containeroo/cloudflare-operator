@@ -25,6 +25,7 @@ import (
 	"os"
 	"time"
 
+	cf "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/dns"
 	"github.com/cloudflare/cloudflare-go/v7/option"
 	"github.com/cloudflare/cloudflare-go/v7/zones"
@@ -39,12 +40,13 @@ type cloudflareClient struct {
 
 const dnsRecordTypeURI = "URI"
 
-const cloudflareRequestTimeout = 10 * time.Minute
+const cloudflareRequestTimeout = 15 * time.Second
 
 func newCloudflareClient(token string, opts ...option.RequestOption) *cloudflareClient {
 	clientOpts := []option.RequestOption{
 		option.WithEnvironmentProduction(),
 		option.WithRequestTimeout(cloudflareRequestTimeout),
+		option.WithMaxRetries(0),
 	}
 	if baseURL, ok := os.LookupEnv("CLOUDFLARE_BASE_URL"); ok {
 		clientOpts = append(clientOpts, option.WithBaseURL(baseURL))
@@ -58,23 +60,38 @@ func newCloudflareClient(token string, opts ...option.RequestOption) *cloudflare
 	}
 }
 
-func cloudflareZoneIDByName(ctx context.Context, cloudflareAPI *cloudflareClient, zoneName string) (string, error) {
+func cloudflareZoneIDByName(ctx context.Context, cloudflareAPI *cloudflareClient, zoneName, accountID string) (string, error) {
 	params := zones.ZoneListParams{}
 	params.Name.Value = zoneName
 	params.Name.Present = true
 	params.PerPage.Value = 50
 	params.PerPage.Present = true
-	pager := cloudflareAPI.Zones.ListAutoPaging(ctx, params)
-	for pager.Next() {
-		zone := pager.Current()
-		if zone.Name == zoneName {
-			return zone.ID, nil
+	if accountID != "" {
+		params.Account = cf.F(zones.ZoneListParamsAccount{ID: cf.F(accountID)})
+	}
+	var id string
+	for page := 1; ; page++ {
+		batch, err := cloudflareAPI.Zones.List(ctx, params)
+		if err != nil {
+			return "", err
 		}
+		for _, zone := range batch.Result {
+			if canonicalDNSName(zone.Name) != zoneName {
+				continue
+			}
+			if id != "" && id != zone.ID {
+				return "", fmt.Errorf("multiple Cloudflare zones match %q; configure spec.cloudflareAccountID", zoneName)
+			}
+			id = zone.ID
+		}
+		if len(batch.Result) < int(params.PerPage.Value) {
+			break
+		}
+		params.Page = cf.F(float64(page + 1))
 	}
-	if err := pager.Err(); err != nil {
-		return "", err
+	if id != "" {
+		return id, nil
 	}
-
 	return "", errors.New("zone could not be found")
 }
 
@@ -98,12 +115,16 @@ func listCloudflareDNSRecords(ctx context.Context, cloudflareAPI *cloudflareClie
 	}
 
 	var records []dns.RecordResponse
-	pager := cloudflareAPI.DNS.Records.ListAutoPaging(ctx, params)
-	for pager.Next() {
-		records = append(records, pager.Current())
-	}
-	if err := pager.Err(); err != nil {
-		return nil, err
+	for page := 1; ; page++ {
+		batch, err := cloudflareAPI.DNS.Records.List(ctx, params)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, batch.Result...)
+		if len(batch.Result) < int(params.PerPage.Value) {
+			break
+		}
+		params.Page = cf.F(float64(page + 1))
 	}
 	return records, nil
 }
@@ -158,7 +179,7 @@ func newCloudflareDNSRecordBody(desiredRecord cloudflareoperatoriov1.DNSRecordSp
 	body.Name.Value, body.Name.Present = desiredRecord.Name, true
 	body.TTL.Value, body.TTL.Present = dns.TTL(normalizedTTL(desiredRecord.TTL)), true
 	body.Type.Value, body.Type.Present = dns.RecordNewParamsBodyType(desiredRecord.Type), true
-	body.Proxied.Value, body.Proxied.Present = proxiedEnabled(desiredRecord.Proxied), true
+	body.Proxied.Value, body.Proxied.Present = recordProxied(desiredRecord), true
 	body.Comment.Value, body.Comment.Present = desiredRecord.Comment, true
 	if desiredRecord.Content != "" || data == nil {
 		body.Content.Value, body.Content.Present = desiredRecord.Content, true
@@ -176,30 +197,11 @@ func newCloudflareDNSRecordBody(desiredRecord cloudflareoperatoriov1.DNSRecordSp
 }
 
 func editCloudflareDNSRecordBody(desiredRecord cloudflareoperatoriov1.DNSRecordSpec) (dns.RecordEditParamsBody, error) {
-	data, err := cloudflareDNSRecordData(desiredRecord)
-	if err != nil {
-		return dns.RecordEditParamsBody{}, err
-	}
-
-	body := dns.RecordEditParamsBody{}
-	body.Name.Value, body.Name.Present = desiredRecord.Name, true
-	body.TTL.Value, body.TTL.Present = dns.TTL(normalizedTTL(desiredRecord.TTL)), true
-	body.Type.Value, body.Type.Present = dns.RecordEditParamsBodyType(desiredRecord.Type), true
-	body.Proxied.Value, body.Proxied.Present = proxiedEnabled(desiredRecord.Proxied), true
-	body.Comment.Value, body.Comment.Present = desiredRecord.Comment, true
-	if desiredRecord.Content != "" || data == nil {
-		body.Content.Value, body.Content.Present = desiredRecord.Content, true
-	}
-	if desiredRecord.Type == "MX" || desiredRecord.Type == dnsRecordTypeURI {
-		body.Priority.Present = true
-		if desiredRecord.Priority != nil {
-			body.Priority.Value = float64(*desiredRecord.Priority)
-		}
-	}
-	if data != nil {
-		body.Data.Value, body.Data.Present = data, true
-	}
-	return body, nil
+	body, err := newCloudflareDNSRecordBody(desiredRecord)
+	return dns.RecordEditParamsBody{
+		Name: body.Name, Content: body.Content, Comment: body.Comment, TTL: body.TTL,
+		Type: cf.F(dns.RecordEditParamsBodyType(desiredRecord.Type)), Priority: body.Priority, Data: body.Data, Proxied: body.Proxied,
+	}, err
 }
 
 func cloudflareDNSRecordData(desiredRecord cloudflareoperatoriov1.DNSRecordSpec) (any, error) {

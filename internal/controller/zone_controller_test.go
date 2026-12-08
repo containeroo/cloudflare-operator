@@ -18,8 +18,10 @@ package controller
 
 import (
 	"context"
-	"os"
+	"net/http/httptest"
 	"testing"
+
+	"github.com/containeroo/cloudflare-operator/test/cloudflarefake"
 
 	"github.com/cloudflare/cloudflare-go/v7/dns"
 	"github.com/fluxcd/pkg/runtime/conditions"
@@ -33,12 +35,11 @@ import (
 )
 
 func TestZoneReconciler_reconcileZone(t *testing.T) {
-	if os.Getenv("CF_API_TOKEN") == "" || os.Getenv("CF_ZONE_ID") == "" {
-		t.Skip("requires CF_API_TOKEN and CF_ZONE_ID for live Cloudflare tests")
-	}
-	cloudflareAPI := newCloudflareClient(os.Getenv("CF_API_TOKEN"))
-
-	zoneID := os.Getenv("CF_ZONE_ID")
+	server := httptest.NewServer(cloudflarefake.New())
+	t.Cleanup(server.Close)
+	t.Setenv("CLOUDFLARE_BASE_URL", server.URL)
+	cloudflareAPI := newCloudflareClient("fixture-token")
+	zoneID := cloudflarefake.ZoneID
 	setup := func() (*ZoneReconciler, *cloudflareoperatoriov1.Zone, *cloudflareoperatoriov1.Account) {
 		zone := &cloudflareoperatoriov1.Zone{
 			ObjectMeta: metav1.ObjectMeta{
@@ -48,7 +49,7 @@ func TestZoneReconciler_reconcileZone(t *testing.T) {
 				Name: "containeroo-test.org",
 			},
 		}
-		secret, account := newTestAccountObjects(os.Getenv("CF_API_TOKEN"))
+		secret, account := newTestAccountObjects("fixture-token")
 
 		r := &ZoneReconciler{
 			Client: fake.NewClientBuilder().
@@ -162,7 +163,7 @@ func TestZoneReconciler_reconcileZone(t *testing.T) {
 		g.Expect(err).ToNot(HaveOccurred())
 
 		_, err = r.reconcileZone(context.TODO(), zone)
-		g.Expect(err).To(Equal(errWaitForAccount))
+		g.Expect(err).NotTo(HaveOccurred())
 
 		g.Expect(zone.Status.Conditions).To(conditions.MatchConditions([]metav1.Condition{
 			*conditions.UnknownCondition(cloudflareoperatoriov1.ConditionTypeReady, cloudflareoperatoriov1.ConditionReasonNotReady, "Cloudflare account is not ready"),

@@ -58,6 +58,18 @@ spec:
                     description: Name of the Account object.
                     type: string
                 type: object
+              allowedNamespaces:
+                description: |-
+                  AllowedNamespaces lists namespaces permitted to manage DNS records in this zone. "*" permits all.
+                  Omission preserves cluster-wide access unless the operator requires an explicit policy.
+                items:
+                  type: string
+                minItems: 1
+                type: array
+              cloudflareAccountID:
+                description: CloudflareAccountID disambiguates equally named zones
+                  visible to one API token.
+                type: string
               ignoredRecords:
                 additionalProperties:
                   items:

@@ -25,11 +25,11 @@ import (
 	"time"
 
 	"github.com/cloudflare/cloudflare-go/v7/dns"
+	"github.com/fluxcd/pkg/runtime/conditions"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apierrutil "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -38,10 +38,8 @@ import (
 
 	cloudflareoperatoriov1 "github.com/containeroo/cloudflare-operator/api/v1"
 	intconditions "github.com/containeroo/cloudflare-operator/internal/conditions"
-	interrors "github.com/containeroo/cloudflare-operator/internal/errors"
 	"github.com/containeroo/cloudflare-operator/internal/metrics"
 	intpredicates "github.com/containeroo/cloudflare-operator/internal/predicates"
-	"github.com/fluxcd/pkg/runtime/patch"
 )
 
 // ZoneReconciler reconciles a Zone object
@@ -51,8 +49,6 @@ type ZoneReconciler struct {
 
 	RetryInterval time.Duration
 }
-
-var errWaitForZone = errors.New("must wait for zone")
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *ZoneReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -64,7 +60,7 @@ func (r *ZoneReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// +kubebuilder:rbac:groups=cloudflare-operator.io,resources=zones,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=cloudflare-operator.io,resources=zones,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=cloudflare-operator.io,resources=zones/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=cloudflare-operator.io,resources=zones/finalizers,verbs=update
 
@@ -73,43 +69,23 @@ func (r *ZoneReconciler) SetupWithManager(mgr ctrl.Manager) error {
 func (r *ZoneReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	zone := &cloudflareoperatoriov1.Zone{}
 	if err := r.Get(ctx, req.NamespacedName, zone); err != nil {
+		if apierrors.IsNotFound(err) {
+			metrics.ZoneFailureCounter.Forget(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	patchHelper := patch.NewSerialPatcher(zone, r.Client)
-
-	defer func() {
-		patchOpts := []patch.Option{}
-
-		if errors.Is(retErr, reconcile.TerminalError(nil)) || (retErr == nil && result.RequeueAfter <= 0) {
-			patchOpts = append(patchOpts, patch.WithStatusObservedGeneration{})
-		}
-
-		// We do not want to return these errors, but rather wait for the
-		// designated RequeueAfter to expire and try again.
-		// However, not returning an error will cause the patch helper to
-		// patch the observed generation, which we do not want. So we ignore
-		// these errors here after patching.
-		retErr = interrors.Ignore(retErr, errWaitForAccount, errWaitForZone)
-
-		if err := patchHelper.Patch(ctx, zone, patchOpts...); err != nil {
-			if !zone.DeletionTimestamp.IsZero() {
-				err = apierrutil.FilterOut(err, func(e error) bool { return apierrors.IsNotFound(e) })
-			}
-			retErr = apierrutil.Reduce(apierrutil.NewAggregate([]error{retErr, err}))
-		}
-	}()
-
+	// Older releases added a finalizer for in-process metrics.
+	if changed, err := setFinalizer(ctx, r.Client, zone, false); changed || err != nil {
+		return ctrl.Result{RequeueAfter: time.Second}, err
+	}
 	if !zone.DeletionTimestamp.IsZero() {
-		r.reconcileDelete(zone)
 		return ctrl.Result{}, nil
 	}
+	defer persistStatus(ctx, r.Client, zone.DeepCopy(), zone, &retErr)
 
-	if !controllerutil.ContainsFinalizer(zone, cloudflareoperatoriov1.CloudflareOperatorFinalizer) {
-		controllerutil.AddFinalizer(zone, cloudflareoperatoriov1.CloudflareOperatorFinalizer)
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	}
-
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
 	return r.reconcileZone(ctx, zone)
 }
 
@@ -119,34 +95,38 @@ func (r *ZoneReconciler) reconcileZone(ctx context.Context, zone *cloudflareoper
 	if err != nil {
 		if errors.Is(err, errWaitForAccount) {
 			intconditions.MarkUnknown(zone, "Cloudflare account is not ready")
-			return ctrl.Result{RequeueAfter: r.RetryInterval}, errWaitForAccount
+			return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
 		}
 		intconditions.MarkFalse(zone, err)
 		return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
 	}
 
-	zoneID, err := cloudflareZoneIDByName(ctx, cloudflareAPI, canonicalDNSName(zone.Spec.Name))
+	zoneID, err := cloudflareZoneIDByName(ctx, cloudflareAPI, canonicalDNSName(zone.Spec.Name), zone.Spec.CloudflareAccountID)
 	if err != nil {
 		intconditions.MarkFalse(zone, err)
-		return ctrl.Result{RequeueAfter: r.RetryInterval}, errWaitForZone
+		return ctrl.Result{}, err
 	}
 
 	zone.Status.ID = zoneID
 
+	intconditions.MarkTrue(zone, "Zone is ready")
 	if zone.Spec.Prune {
 		if err := r.handlePrune(ctx, cloudflareAPI, zone); err != nil {
-			intconditions.MarkFalse(zone, fmt.Errorf("failed to prune DNS records: %v", err))
-			return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+			conditions.MarkFalse(zone, "Pruned", "PruneFailed", "%s", err)
+			return ctrl.Result{}, err
 		}
+		conditions.MarkTrue(zone, "Pruned", "Pruned", "Unmanaged records pruned")
+	} else {
+		meta.RemoveStatusCondition(&zone.Status.Conditions, "Pruned")
 	}
-
-	intconditions.MarkTrue(zone, "Zone is ready")
 
 	return ctrl.Result{RequeueAfter: positiveInterval(zone.Spec.Interval.Duration)}, nil
 }
 
 // handlePrune deletes DNS records that are not managed by the operator if enabled
 func (r *ZoneReconciler) handlePrune(ctx context.Context, cloudflareAPI *cloudflareClient, zone *cloudflareoperatoriov1.Zone) error {
+	bindingMu.Lock()
+	defer bindingMu.Unlock()
 	log := ctrl.LoggerFrom(ctx)
 	ignored := make(map[string][]*regexp.Regexp)
 	for recordType, patterns := range zone.Spec.IgnoredRecords {
@@ -181,6 +161,12 @@ func (r *ZoneReconciler) handlePrune(ctx context.Context, cloudflareAPI *cloudfl
 		return err
 	}
 
+	pendingComments := make(map[string]struct{})
+	for _, record := range dnsRecords.Items {
+		if record.Status.Pending != nil && record.Status.Pending.ZoneID == zone.Status.ID {
+			pendingComments[creationCommentPrefix+string(record.UID)] = struct{}{}
+		}
+	}
 	dnsRecordMap, dnsRecordSpecMap := managedDNSRecordKeysForZone(zone, dnsRecords.Items, zones.Items)
 
 	for _, cloudflareDNSRecord := range cloudflareDNSRecords {
@@ -189,6 +175,9 @@ func (r *ZoneReconciler) handlePrune(ctx context.Context, cloudflareAPI *cloudfl
 			continue
 		}
 
+		if _, found := pendingComments[cloudflareDNSRecord.Comment]; found {
+			continue
+		}
 		if _, found := dnsRecordMap[cloudflareDNSRecord.ID]; found {
 			continue
 		}
@@ -209,17 +198,21 @@ func managedDNSRecordKeysForZone(zone *cloudflareoperatoriov1.Zone, dnsRecords [
 	dnsRecordSpecMap := make(map[string]struct{})
 
 	for _, dnsRecord := range dnsRecords {
+		if old := dnsRecord.Status.Previous; old != nil && old.ZoneID == zone.Status.ID {
+			dnsRecordMap[old.RecordID] = struct{}{}
+		}
 		if dnsRecord.Status.RecordID != "" && dnsRecord.Status.ZoneID != "" {
 			if dnsRecord.Status.ZoneID == zone.Status.ID {
 				dnsRecordMap[dnsRecord.Status.RecordID] = struct{}{}
+				continue
 			}
-			continue
 		}
-		if matchedZone := findZoneForDNSRecord(dnsRecord.Spec.Name, zones); matchedZone == nil || matchedZone.Name != zone.Name {
+		matchedZone, err := selectZone(&dnsRecord, zones)
+		if err != nil || matchedZone.Name != zone.Name || !namespaceAllowed(zone, dnsRecord.Namespace, false) {
 			continue
 		}
 
-		if dnsRecord.Status.RecordID != "" {
+		if dnsRecord.Status.RecordID != "" && dnsRecord.Status.ZoneID == "" {
 			dnsRecordMap[dnsRecord.Status.RecordID] = struct{}{}
 			continue
 		}
@@ -249,16 +242,14 @@ func (r *ZoneReconciler) requestsForAccountSecretChange(ctx context.Context, o c
 	secret := client.ObjectKeyFromObject(o)
 
 	var accounts cloudflareoperatoriov1.AccountList
-	if err := r.List(ctx, &accounts); err != nil {
+	if err := r.List(ctx, &accounts, client.MatchingFields{accountSecretIndex: secret.String()}); err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "failed to list Accounts for account secret change")
 		return nil
 	}
 
 	accountNames := make(map[string]struct{})
 	for i := range accounts.Items {
-		if accountMatchesSecret(&accounts.Items[i], secret) {
-			accountNames[accounts.Items[i].Name] = struct{}{}
-		}
+		accountNames[accounts.Items[i].Name] = struct{}{}
 	}
 
 	return r.requestsForAccountNames(ctx, accountNames)
@@ -298,12 +289,6 @@ func (r *ZoneReconciler) requestsForAccountNames(ctx context.Context, accountNam
 	}
 
 	return reqs
-}
-
-// reconcileDelete reconciles the deletion of the zone
-func (r *ZoneReconciler) reconcileDelete(zone *cloudflareoperatoriov1.Zone) {
-	metrics.ZoneFailureCounter.DeleteLabelValues(zone.Name, zone.Spec.Name)
-	controllerutil.RemoveFinalizer(zone, cloudflareoperatoriov1.CloudflareOperatorFinalizer)
 }
 
 func matchesIgnored(name string, patterns []*regexp.Regexp) bool {

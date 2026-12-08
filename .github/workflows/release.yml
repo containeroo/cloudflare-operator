@@ -37,7 +37,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Generate CRDs
-        run: make kustomize && make crd && git reset --hard
+        run: |
+          make crd
+          git diff --exit-code -- config/crd config/rbac
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:

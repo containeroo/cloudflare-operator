@@ -10,16 +10,23 @@ metadata:
     app.kubernetes.io/created-by: cloudflare-operator
     app.kubernetes.io/part-of: cloudflare-operator
     app.kubernetes.io/managed-by: kustomize
-  name: controller-manager-metrics-monitor
+  name: cloudflare-operator-controller-manager-metrics-monitor
   namespace: system
 spec:
   endpoints:
     - path: /metrics
       port: https
       scheme: https
-      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      authorization:
+        credentials:
+          name: cloudflare-operator-metrics-reader-token
+          key: token
       tlsConfig:
-        insecureSkipVerify: true
+        ca:
+          configMap:
+            name: metrics-ca
+            key: ca.crt
+        serverName: cloudflare-operator-controller-manager-metrics-service.cloudflare-operator-system.svc
   selector:
     matchLabels:
       control-plane: controller-manager

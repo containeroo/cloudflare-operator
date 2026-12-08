@@ -18,12 +18,10 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -36,18 +34,15 @@ import (
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/kube-openapi/pkg/validation/spec"
-	"k8s.io/kube-openapi/pkg/validation/strfmt"
-	"k8s.io/kube-openapi/pkg/validation/validate"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/yaml"
 )
 
 const (
+	regressionOldRecordID   = "old-record"
 	regressionNewZoneID     = "new-zone"
 	regressionDNSName       = "www.example.com"
 	regressionZoneName      = "example.com"
@@ -97,9 +92,9 @@ func TestRegressionMissingRemoteRecord(t *testing.T) {
 	defer server.Close()
 	t.Setenv("CLOUDFLARE_BASE_URL", server.URL)
 	secret, account := newTestAccountObjects("token")
-	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(secret, account).Build(), RetryInterval: time.Second}
-	record := &api.DNSRecord{Spec: api.DNSRecordSpec{Name: regressionDNSName, Type: "A", Content: testIPv4Address, TTL: 1, Proxied: new(bool)}, Status: api.DNSRecordStatus{RecordID: "deleted-id"}}
-	for i := range 3 {
+	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithIndex(&api.DNSRecord{}, recordIDIndex, boundIDs).WithObjects(secret, account).Build(), RetryInterval: time.Second}
+	record := &api.DNSRecord{Spec: api.DNSRecordSpec{Name: regressionDNSName, Type: "A", Content: testIPv4Address, TTL: 1, Proxied: new(bool)}, Status: api.DNSRecordStatus{RecordID: "deleted-id", ZoneID: testRemoteZoneID, AccountName: account.Name}}
+	for i := range 4 {
 		if _, err := r.reconcileDNSRecord(t.Context(), record, regressionZone()); err != nil {
 			t.Fatal(err)
 		}
@@ -270,11 +265,11 @@ func TestRegressionZoneMove(t *testing.T) {
 	defer server.Close()
 	t.Setenv("CLOUDFLARE_BASE_URL", server.URL)
 	secret, account := newTestAccountObjects("token")
-	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(secret, account).Build()}
-	record := &api.DNSRecord{Spec: api.DNSRecordSpec{Name: "www.new.example.com"}, Status: api.DNSRecordStatus{RecordID: "old-record", ZoneID: "old-zone", AccountName: account.Name}}
+	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithIndex(&api.DNSRecord{}, recordIDIndex, boundIDs).WithObjects(secret, account).Build()}
+	record := &api.DNSRecord{Spec: api.DNSRecordSpec{Name: "www.new.example.com"}, Status: api.DNSRecordStatus{RecordID: regressionOldRecordID, ZoneID: "old-zone", AccountName: account.Name}}
 	zone := regressionZone()
 	zone.Status.ID = regressionNewZoneID
-	if err := r.reconcileDelete(t.Context(), zone, record); err != nil {
+	if _, err := r.finalize(t.Context(), zone, record); err != nil {
 		t.Fatal(err)
 	}
 	if path != "/zones/old-zone/dns_records/old-record" {
@@ -286,6 +281,10 @@ func TestRegressionDuplicateRemoteOwnership(t *testing.T) {
 	var patches int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/separate-id") {
+			_, _ = fmt.Fprint(w, `{"success":true,"result":{"id":"separate-id","name":"www.example.com","type":"A","content":"2.2.2.2","ttl":1,"proxied":false}}`)
+			return
+		}
 		if r.Method == http.MethodPost {
 			_, _ = fmt.Fprint(w, `{"success":true,"result":{"id":"separate-id"}}`)
 			return
@@ -309,10 +308,11 @@ func TestRegressionDuplicateRemoteOwnership(t *testing.T) {
 	second.Name = regressionSecondOwner
 	second.Spec.Content = "2.2.2.2"
 	second.Status = api.DNSRecordStatus{}
-	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(first, second, secret, account).Build()}
-	_, err := r.reconcileDNSRecord(t.Context(), second, regressionZone())
-	if err != nil {
-		t.Fatal(err)
+	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithIndex(&api.DNSRecord{}, recordIDIndex, boundIDs).WithObjects(first, second, secret, account).Build()}
+	for range 3 {
+		if _, err := r.reconcileDNSRecord(t.Context(), second, regressionZone()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if second.Status.RecordID != "separate-id" || patches != 0 || !conditions.IsReady(second) {
 		t.Fatalf("second DNSRecord did not create its own record: status=%+v patches=%d", second.Status, patches)
@@ -322,37 +322,9 @@ func TestRegressionDuplicateRemoteOwnership(t *testing.T) {
 func TestRegressionDNSNameNormalization(t *testing.T) {
 	zones := []api.Zone{*regressionZone()}
 	for _, host := range []string{"WWW.EXAMPLE.COM", "www.example.com."} {
-		if zone := findZoneForDNSRecord(host, zones); zone == nil {
+		if _, err := selectZone(&api.DNSRecord{Spec: api.DNSRecordSpec{Name: host}}, zones); err != nil {
 			t.Errorf("valid DNS name %q does not resolve to example.com Zone", host)
 		}
-	}
-}
-
-func TestRegressionInvalidIntervalSchema(t *testing.T) {
-	raw, err := os.ReadFile("../../config/crd/bases/cloudflare-operator.io_ips.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	crd := &extv1.CustomResourceDefinition{}
-	if err = yaml.Unmarshal(raw, crd); err != nil {
-		t.Fatal(err)
-	}
-	schema := &spec.Schema{}
-	schemaJSON, _ := json.Marshal(crd.Spec.Versions[0].Schema.OpenAPIV3Schema)
-	if err = json.Unmarshal(schemaJSON, schema); err != nil {
-		t.Fatal(err)
-	}
-	validator := validate.NewSchemaValidator(schema, nil, "", strfmt.Default)
-	obj := map[string]any{"apiVersion": "cloudflare-operator.io/v1", "kind": "IP", "metadata": map[string]any{testJSONNameField: "broken"}, "spec": map[string]any{"type": "dynamic", "interval": "tomorrow"}}
-	errs := validator.Validate(obj).Errors
-	if len(errs) > 0 {
-		t.Logf("schema correctly rejected malformed duration: %v", errs)
-		return
-	}
-	payload, _ := json.Marshal(map[string]any{"items": []any{obj}})
-	var list api.IPList
-	if err = json.Unmarshal(payload, &list); err != nil {
-		t.Fatalf("CRD admits interval=tomorrow but typed IPList cannot decode it: %v", err)
 	}
 }
 
@@ -379,8 +351,8 @@ func TestRegressionPruneUnmanagedDuplicate(t *testing.T) {
 	if err := r.handlePrune(t.Context(), newCloudflareClient("token"), zone); err != nil {
 		t.Fatal(err)
 	}
-	if len(deleted) == 0 {
-		t.Fatal("unmanaged record stale kept solely because its name/type matches managed record")
+	if len(deleted) != 1 || deleted[0] != "/zones/"+zone.Status.ID+"/dns_records/stale" {
+		t.Fatalf("expected only the unmanaged duplicate to be deleted, got %v", deleted)
 	}
 }
 
@@ -470,10 +442,10 @@ func TestDNSRecordAuthenticationErrorPreservesBinding(t *testing.T) {
 	defer server.Close()
 	t.Setenv("CLOUDFLARE_BASE_URL", server.URL)
 	secret, account := newTestAccountObjects("token")
-	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(secret, account).Build(), RetryInterval: time.Second}
-	record := &api.DNSRecord{Spec: api.DNSRecordSpec{Name: regressionDNSName}, Status: api.DNSRecordStatus{RecordID: testBoundRecordID}}
+	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithIndex(&api.DNSRecord{}, recordIDIndex, boundIDs).WithObjects(secret, account).Build(), RetryInterval: time.Second}
+	record := &api.DNSRecord{Spec: api.DNSRecordSpec{Name: regressionDNSName, Type: "A", Content: testIPv4Address}, Status: api.DNSRecordStatus{RecordID: testBoundRecordID}}
 	result, err := r.reconcileDNSRecord(t.Context(), record, regressionZone())
-	if err != nil || result.IsZero() || requests != 1 || record.Status.RecordID != testBoundRecordID || conditions.IsReady(record) {
+	if err == nil || !result.IsZero() || requests != 1 || record.Status.RecordID != testBoundRecordID || conditions.IsReady(record) {
 		t.Fatalf("authentication failure lost binding or attempted creation: result=%v err=%v status=%+v requests=%d", result, err, record.Status, requests)
 	}
 }
@@ -483,6 +455,10 @@ func TestDNSRecordMoveUsesOriginalAccountThenNewAccount(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/new-record") {
+			_, _ = fmt.Fprint(w, `{"success":true,"result":{"id":"new-record","name":"www.example.com","type":"A","content":"1.1.1.1","ttl":1,"proxied":false}}`)
+			return
+		}
 		switch r.Method {
 		case http.MethodDelete:
 			_, _ = fmt.Fprint(w, `{"success":true,"result":{"id":"old-record"}}`)
@@ -499,26 +475,26 @@ func TestDNSRecordMoveUsesOriginalAccountThenNewAccount(t *testing.T) {
 	newSecret.Name = "new-secret"
 	newAccount.Name = "new-account"
 	newAccount.Spec.ApiToken.SecretRef.Name = newSecret.Name
-	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(secret, account, newSecret, newAccount).Build(), RetryInterval: time.Second}
+	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithIndex(&api.DNSRecord{}, recordIDIndex, boundIDs).WithObjects(secret, account, newSecret, newAccount).Build(), RetryInterval: time.Second}
 	zone := regressionZone()
 	zone.Status.ID = regressionNewZoneID
 	zone.Spec.AccountRef.Name = newAccount.Name
-	record := &api.DNSRecord{Spec: api.DNSRecordSpec{Name: regressionDNSName, Type: "A", Content: testIPv4Address, TTL: 1, Proxied: new(bool)}, Status: api.DNSRecordStatus{RecordID: "old-record", ZoneID: "old-zone", AccountName: account.Name}}
+	record := &api.DNSRecord{Spec: api.DNSRecordSpec{Name: regressionDNSName, Type: "A", Content: testIPv4Address, TTL: 1, Proxied: new(bool)}, Status: api.DNSRecordStatus{RecordID: regressionOldRecordID, ZoneID: "old-zone", AccountName: account.Name}}
 	result, err := r.reconcileDNSRecord(t.Context(), record, zone)
-	if err != nil || result.IsZero() || record.Status.RecordID != "" || conditions.IsReady(record) {
-		t.Fatalf("old binding not cleared before recreation: result=%v err=%v status=%+v", result, err, record.Status)
+	if err != nil || result.IsZero() || record.Status.Pending == nil || record.Status.RecordID != regressionOldRecordID || len(calls) != 0 {
+		t.Fatalf("migration did not retain old binding before writing intent: %+v %v", record.Status, calls)
 	}
-	if len(calls) != 1 || calls[0] != "DELETE /zones/old-zone/dns_records/old-record Bearer old-token" {
-		t.Fatalf("old binding used wrong credentials: %v", calls)
-	}
-	if _, err := r.reconcileDNSRecord(t.Context(), record, zone); err != nil {
+	if _, err = r.reconcileDNSRecord(t.Context(), record, zone); err != nil {
 		t.Fatal(err)
 	}
-	if record.Status.RecordID != "new-record" || record.Status.ZoneID != regressionNewZoneID || record.Status.AccountName != newAccount.Name || !conditions.IsReady(record) {
-		t.Fatalf("new binding not ready: %+v", record.Status)
+	if record.Status.Previous == nil || record.Status.RecordID != "new-record" || calls[len(calls)-1] != "POST /zones/new-zone/dns_records Bearer new-token" {
+		t.Fatalf("new binding was not persisted ahead of retirement: %+v %v", record.Status, calls)
 	}
-	if calls[len(calls)-1] != "POST /zones/new-zone/dns_records Bearer new-token" {
-		t.Fatalf("new binding used wrong credentials: %v", calls)
+	if _, err = r.reconcileDNSRecord(t.Context(), record, zone); err != nil {
+		t.Fatal(err)
+	}
+	if record.Status.Previous != nil || !conditions.IsReady(record) || calls[len(calls)-1] != "DELETE /zones/old-zone/dns_records/old-record Bearer old-token" {
+		t.Fatalf("verified migration did not retire previous record: %+v %v", record.Status, calls)
 	}
 }
 

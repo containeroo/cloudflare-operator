@@ -28,6 +28,8 @@ type DNSRecordSpecIPRef struct {
 }
 
 // DNSRecordSpec defines the desired state of DNSRecord
+// +kubebuilder:validation:XValidation:rule="!has(self.proxied) || !self.proxied || !has(self.type) || self.type in ['A','AAAA','CNAME'] || (oldSelf.hasValue() && has(oldSelf.value().proxied) && oldSelf.value().proxied && has(oldSelf.value().type) && oldSelf.value().type == self.type)",optionalOldSelf=true,message="only A, AAAA and CNAME records can be proxied"
+// +kubebuilder:validation:XValidation:rule="!has(self.ttl) || self.ttl == 1 || (has(self.proxied) && !self.proxied) || (has(self.type) && !(self.type in ['A','AAAA','CNAME']))",message="proxied records require automatic TTL (1)"
 type DNSRecordSpec struct {
 	// DNS record name (e.g. example.com)
 	// +kubebuilder:validation:MaxLength=255
@@ -48,10 +50,11 @@ type DNSRecordSpec struct {
 	// +optional
 	Type string `json:"type,omitempty"`
 	// Whether the record is receiving the performance and security benefits of Cloudflare
-	// +kubebuilder:default=true
+	// Defaults to true for A, AAAA and CNAME. Other types are DNS-only.
 	// +optional
 	Proxied *bool `json:"proxied,omitempty"`
-	// Time to live, in seconds, of the DNS record. Must be between 60 and 86400, or 1 for "automatic" (e.g. 3600)
+	// Time to live, in seconds, of the DNS record. Use 1 for automatic, or 60–86400 (30–86400 on Enterprise zones).
+	// +kubebuilder:validation:XValidation:rule="self == 1 || self >= 30",message="TTL must be automatic (1) or at least 30 seconds"
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=86400
 	// +kubebuilder:default=1
@@ -78,8 +81,19 @@ type DNSRecordSpec struct {
 	Interval metav1.Duration `json:"interval,omitempty"`
 }
 
+// DNSBinding identifies an individual Cloudflare record across spec changes.
+type DNSBinding struct {
+	ZoneID      string `json:"zoneID"`
+	AccountName string `json:"accountName"`
+	RecordID    string `json:"recordID,omitempty"`
+}
+
 // DNSRecordStatus defines the observed state of DNSRecord
 type DNSRecordStatus struct {
+	// Pending identifies the destination before creating a record with this object's UID as its temporary comment.
+	Pending *DNSBinding `json:"pending,omitempty"`
+	// Previous is retained until the replacement is synced and the former record is deleted.
+	Previous *DNSBinding `json:"previous,omitempty"`
 	// Conditions contains the different condition statuses for the DNSRecord object.
 	// +optional
 	Conditions []metav1.Condition `json:"conditions"`

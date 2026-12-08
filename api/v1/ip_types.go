@@ -24,7 +24,8 @@ import (
 
 type IPSpecIPSources struct {
 	// URL of the IP source (e.g. https://checkip.amazonaws.com)
-	URL string `json:"url,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	URL string `json:"url"`
 	// RequestBody to be sent to the URL
 	// +optional
 	RequestBody string `json:"requestBody,omitempty"`
@@ -32,7 +33,8 @@ type IPSpecIPSources struct {
 	// +optional
 	RequestHeaders *apiextensionsv1.JSON `json:"requestHeaders,omitempty"`
 	// RequestHeadersSecretRef is a secret reference to the headers to be sent to the URL (e.g. for authentication)
-	// where the key is the header name and the value is the header value
+	// The Secret must authorize the exact HTTPS destination in cloudflare-operator.io/ip-source-url
+	// and list the permitted header keys in cloudflare-operator.io/ip-source-headers.
 	// +optional
 	RequestHeadersSecretRef corev1.SecretReference `json:"requestHeadersSecretRef,omitempty"`
 	// RequestMethod defines the HTTP method to be used
@@ -50,7 +52,9 @@ type IPSpecIPSources struct {
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
 }
 
-// IPSpec defines the desired state of IP
+// IPSpec defines the desired state of IP.
+// +kubebuilder:validation:XValidation:rule="self.type != 'static' || (has(self.address) && size(self.address) > 0)",message="static IPs require an address"
+// +kubebuilder:validation:XValidation:rule="self.type != 'dynamic' || (has(self.ipSources) && size(self.ipSources) > 0)",message="dynamic IPs require at least one source"
 type IPSpec struct {
 	// IP address (omit if type is dynamic)
 	// +optional
@@ -95,7 +99,7 @@ type IP struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   IPSpec   `json:"spec,omitempty"`
+	Spec   IPSpec   `json:"spec"`
 	Status IPStatus `json:"status,omitempty"`
 }
 

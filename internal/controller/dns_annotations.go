@@ -32,9 +32,17 @@ func parseDNSAnnotations(annotations map[string]string, defaultReconcileInterval
 	dnsRecordSpec.AccountRef.Name = annotations["cloudflare-operator.io/account-ref"]
 	dnsRecordSpec.IPRef.Name = annotations["cloudflare-operator.io/ip-ref"]
 
+	dnsRecordSpec.Type = annotations["cloudflare-operator.io/type"]
+	if dnsRecordSpec.Type == "" {
+		dnsRecordSpec.Type = "A"
+	}
+
 	proxied, err := strconv.ParseBool(annotations["cloudflare-operator.io/proxied"])
+	proxyable := recordProxied(dnsRecordSpec)
 	if err != nil {
-		proxied = true
+		proxied = proxyable
+	} else {
+		proxied = proxyable && proxied
 	}
 
 	dnsRecordSpec.Proxied = &proxied
@@ -42,15 +50,10 @@ func parseDNSAnnotations(annotations map[string]string, defaultReconcileInterval
 	if err != nil {
 		ttl = 1
 	}
-	if *dnsRecordSpec.Proxied && ttl != 1 {
+	if recordProxied(dnsRecordSpec) && ttl != 1 {
 		ttl = 1
 	}
 	dnsRecordSpec.TTL = ttl
-
-	dnsRecordSpec.Type = annotations["cloudflare-operator.io/type"]
-	if dnsRecordSpec.Type == "" {
-		dnsRecordSpec.Type = "A"
-	}
 
 	intervalDuration, err := time.ParseDuration(annotations["cloudflare-operator.io/interval"])
 	if err != nil || intervalDuration <= 0 {

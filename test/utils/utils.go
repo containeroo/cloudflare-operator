@@ -17,47 +17,24 @@ limitations under the License.
 package utils
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
-	cloudflare "github.com/cloudflare/cloudflare-go/v7"
-	"github.com/cloudflare/cloudflare-go/v7/dns"
-	"github.com/cloudflare/cloudflare-go/v7/option"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive,staticcheck
 )
 
-const (
-	prometheusOperatorVersion = "v0.68.0"
-	prometheusOperatorURL     = "https://github.com/prometheus-operator/prometheus-operator/" +
-		"releases/download/%s/bundle.yaml"
-)
-
-func warnError(err error) {
-	fmt.Fprintf(GinkgoWriter, "warning: %v\n", err) // nolint:errcheck
-}
-
-// InstallPrometheusOperator installs the prometheus Operator to be used to export the enabled metrics.
-func InstallPrometheusOperator() error {
-	url := fmt.Sprintf(prometheusOperatorURL, prometheusOperatorVersion)
-	cmd := exec.Command("kubectl", "create", "-f", url)
-	_, err := Run(cmd)
-	return err
-}
-
 // Run executes the provided command within this context
 func Run(cmd *exec.Cmd) ([]byte, error) {
-	dir, _ := GetProjectDir()
-	cmd.Dir = dir
-
-	if err := os.Chdir(cmd.Dir); err != nil {
-		fmt.Fprintf(GinkgoWriter, "chdir dir: %s\n", err) // nolint:errcheck
+	dir, err := GetProjectDir()
+	if err != nil {
+		return nil, err
 	}
-
-	cmd.Env = append(os.Environ(), "GO111MODULE=on")
+	cmd.Dir = dir
 	command := strings.Join(cmd.Args, " ")
 	fmt.Fprintf(GinkgoWriter, "running: %s\n", command) // nolint:errcheck
 	output, err := cmd.CombinedOutput()
@@ -66,27 +43,6 @@ func Run(cmd *exec.Cmd) ([]byte, error) {
 	}
 
 	return output, nil
-}
-
-// UninstallPrometheusOperator uninstalls the prometheus
-func UninstallPrometheusOperator() {
-	url := fmt.Sprintf(prometheusOperatorURL, prometheusOperatorVersion)
-	cmd := exec.Command("kubectl", "delete", "-f", url)
-	if _, err := Run(cmd); err != nil {
-		warnError(err)
-	}
-}
-
-// LoadImageToKindCluster loads a local docker image to the kind cluster
-func LoadImageToKindClusterWithName(name string) error {
-	cluster := "cloudflare-operator-test"
-	if v, ok := os.LookupEnv("KIND_CLUSTER"); ok {
-		cluster = v
-	}
-	kindOptions := []string{"load", "docker-image", name, "--name", cluster}
-	cmd := exec.Command("kind", kindOptions...)
-	_, err := Run(cmd)
-	return err
 }
 
 // GetNonEmptyLines converts given command output string into individual objects
@@ -108,8 +64,13 @@ func GetProjectDir() (string, error) {
 	if err != nil {
 		return wd, err
 	}
-	wd = strings.ReplaceAll(wd, "/test/e2e", "")
-	return wd, nil
+	for filepath.Dir(wd) != wd {
+		if _, err := os.Stat(filepath.Join(wd, "go.mod")); err == nil {
+			return wd, nil
+		}
+		wd = filepath.Dir(wd)
+	}
+	return "", fmt.Errorf("could not find go.mod from the working directory")
 }
 
 func VerifyObjectReady(objType, objName string) error {
@@ -134,102 +95,35 @@ func VerifyObjectReady(objType, objName string) error {
 }
 
 func VerifyDNSRecordContent(objName, expectedContent string) error {
-	cmd := exec.Command(
-		"kubectl", "get", "dnsrecord", objName,
-		"-n", "cloudflare-operator-system", "-o", "jsonpath={.spec.name}",
-	)
-	recordName, err := Run(cmd)
-	if err != nil {
-		return err
-	}
-
-	cmd = exec.Command(
-		"kubectl",
-		"get",
-		"dnsrecord",
-		objName,
-		"-n",
-		"cloudflare-operator-system",
-		"-o",
-		"jsonpath={.status.recordID}",
-	)
-	recordID, err := Run(cmd)
-	if err != nil {
-		return err
-	}
-	if string(recordID) == "" {
-		return fmt.Errorf("dnsrecord %s has no Cloudflare record ID yet", objName)
-	}
-
-	api := cloudflare.NewClient(option.WithAPIToken(os.Getenv("CF_API_TOKEN")))
-
-	zoneID, err := zoneIDForDNSRecordName(strings.TrimSpace(string(recordName)))
-	if err != nil {
-		return err
-	}
-
-	record, err := api.DNS.Records.Get(
-		context.Background(),
-		strings.TrimSpace(string(recordID)),
-		dns.RecordGetParams{
-			ZoneID: cloudflare.String(zoneID),
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("failed to get Cloudflare DNS record %s: %w", string(recordID), err)
-	}
-	if record.Content != expectedContent {
-		return fmt.Errorf("dnsrecord has unexpected content: %s", record.Content)
-	}
-	return nil
-}
-
-func zoneIDForDNSRecordName(dnsRecordName string) (string, error) {
-	if zoneID := strings.TrimSpace(os.Getenv("CF_ZONE_ID")); zoneID != "" {
-		return zoneID, nil
-	}
-
-	cmd := exec.Command("kubectl", "get", "zones", "-o", "json")
+	cmd := exec.Command("kubectl", "-n", "cloudflare-operator-system", "get", "dnsrecord", objName,
+		"-o", "jsonpath={.status.zoneID} {.status.recordID}")
 	output, err := Run(cmd)
 	if err != nil {
-		return "", err
+		return err
 	}
-
-	var zoneList struct {
-		Items []struct {
-			Spec struct {
-				Name string `json:"name"`
-			} `json:"spec"`
-			Status struct {
-				ID string `json:"id"`
-			} `json:"status"`
-		} `json:"items"`
+	binding := strings.Fields(string(output))
+	if len(binding) != 2 {
+		return fmt.Errorf("dnsrecord %s has no complete Cloudflare binding yet", objName)
 	}
-	if err := json.Unmarshal(output, &zoneList); err != nil {
-		return "", fmt.Errorf("failed to parse zones: %w", err)
+	// Use the API server's service proxy to read the provider from outside Kind.
+	resource := "/api/v1/namespaces/cloudflare-operator-system/services/http:cloudflare-fixture:http/proxy/zones/" +
+		url.PathEscape(binding[0]) + "/dns_records/" + url.PathEscape(binding[1])
+	output, err = Run(exec.Command("kubectl", "get", "--raw", resource))
+	if err != nil {
+		return err
 	}
-
-	longestMatch := ""
-	zoneID := ""
-	for _, zone := range zoneList.Items {
-		if dnsRecordName != zone.Spec.Name && !strings.HasSuffix(dnsRecordName, "."+zone.Spec.Name) {
-			continue
-		}
-		if len(zone.Spec.Name) <= len(longestMatch) {
-			continue
-		}
-		longestMatch = zone.Spec.Name
-		zoneID = zone.Status.ID
+	var remote struct {
+		Result struct {
+			Content string `json:"content"`
+		} `json:"result"`
 	}
-
-	if zoneID == "" {
-		if longestMatch != "" {
-			return "", fmt.Errorf("zone %q matched DNS record %q but has no status.id yet", longestMatch, dnsRecordName)
-		}
-		return "", fmt.Errorf("no Zone matched DNS record %q and CF_ZONE_ID is not set", dnsRecordName)
+	if err := json.Unmarshal(output, &remote); err != nil {
+		return err
 	}
-
-	return zoneID, nil
+	if remote.Result.Content != expectedContent {
+		return fmt.Errorf("dnsrecord has unexpected content: %s", remote.Result.Content)
+	}
+	return nil
 }
 
 func VerifyDNSRecordAbsent(objName string) error {

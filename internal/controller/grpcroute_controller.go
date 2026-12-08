@@ -41,7 +41,7 @@ type GRPCRouteReconciler struct {
 // SetupWithManager sets up the controller with the Manager.
 func (r *GRPCRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&gatewayv1.GRPCRoute{}, builder.WithPredicates(intpredicates.DNSFromGRPCRoutePredicate{})).
+		For(&gatewayv1.GRPCRoute{}, builder.WithPredicates(intpredicates.DNSHostPredicate{})).
 		Owns(&cloudflareoperatoriov1.DNSRecord{}, builder.MatchEveryOwner).
 		Complete(r)
 }
@@ -63,5 +63,5 @@ func (r *GRPCRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		RetryInterval:            r.RetryInterval,
 		DefaultReconcileInterval: r.DefaultReconcileInterval,
 	}
-	return hostReconciler.Reconcile(ctx, grpcRoute, grpcRoute.GetAnnotations(), gatewayHostnamesToHosts(grpcRoute.Spec.Hostnames))
+	return hostReconciler.Reconcile(ctx, grpcRoute, grpcRoute.GetAnnotations(), intpredicates.Hostnames(grpcRoute))
 }

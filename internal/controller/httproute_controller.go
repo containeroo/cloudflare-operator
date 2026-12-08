@@ -41,7 +41,7 @@ type HTTPRouteReconciler struct {
 // SetupWithManager sets up the controller with the Manager.
 func (r *HTTPRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&gatewayv1.HTTPRoute{}, builder.WithPredicates(intpredicates.DNSFromHTTPRoutePredicate{})).
+		For(&gatewayv1.HTTPRoute{}, builder.WithPredicates(intpredicates.DNSHostPredicate{})).
 		Owns(&cloudflareoperatoriov1.DNSRecord{}, builder.MatchEveryOwner).
 		Complete(r)
 }
@@ -63,5 +63,5 @@ func (r *HTTPRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		RetryInterval:            r.RetryInterval,
 		DefaultReconcileInterval: r.DefaultReconcileInterval,
 	}
-	return hostReconciler.Reconcile(ctx, httpRoute, httpRoute.GetAnnotations(), gatewayHostnamesToHosts(httpRoute.Spec.Hostnames))
+	return hostReconciler.Reconcile(ctx, httpRoute, httpRoute.GetAnnotations(), intpredicates.Hostnames(httpRoute))
 }

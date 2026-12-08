@@ -179,7 +179,7 @@ func TestCloudflareAPIForAccountName(t *testing.T) {
 		api, err := cloudflareAPIForAccountName(context.TODO(), kubeClient, otherAccount.Name)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(api).ToNot(BeNil())
-		zoneID, err := cloudflareZoneIDByName(t.Context(), api, "example.com")
+		zoneID, err := cloudflareZoneIDByName(t.Context(), api, "example.com", "")
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(zoneID).To(Equal("zone-id"))
 	})

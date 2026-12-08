@@ -1,3 +1,5 @@
+//go:build e2e
+
 /*
 Copyright 2025 containeroo
 
@@ -18,6 +20,7 @@ package e2e
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"time"
 
@@ -30,15 +33,6 @@ import (
 const namespace = "cloudflare-operator-system"
 
 var _ = Describe("controller", Ordered, func() {
-	BeforeAll(func() {
-		By("installing prometheus operator")
-		Expect(utils.InstallPrometheusOperator()).To(Succeed())
-
-		By("creating manager namespace")
-		cmd := exec.Command("kubectl", "create", "ns", namespace)
-		_, _ = utils.Run(cmd)
-	})
-
 	AfterEach(func() {
 		if !CurrentSpecReport().Failed() {
 			return
@@ -57,68 +51,13 @@ var _ = Describe("controller", Ordered, func() {
 		}
 	})
 
-	AfterAll(func() {
-		By("uninstalling the Prometheus manager bundle")
-		utils.UninstallPrometheusOperator()
-
-		By("removing all ingresses")
-		cmd := exec.Command("kubectl", "delete", "ingresses", "--all", "--all-namespaces")
-		_, _ = utils.Run(cmd)
-
-		By("removing all httproutes")
-		cmd = exec.Command("kubectl", "delete", "httproutes", "--all", "--all-namespaces")
-		_, _ = utils.Run(cmd)
-
-		By("removing all tlsroutes")
-		cmd = exec.Command("kubectl", "delete", "tlsroutes", "--all", "--all-namespaces")
-		_, _ = utils.Run(cmd)
-
-		By("removing all grpcroutes")
-		cmd = exec.Command("kubectl", "delete", "grpcroutes", "--all", "--all-namespaces")
-		_, _ = utils.Run(cmd)
-
-		By("removing all dnsrecords")
-		cmd = exec.Command("kubectl", "delete", "dnsrecords", "--all", "--all-namespaces")
-		_, _ = utils.Run(cmd)
-
-		By("removing all ips")
-		cmd = exec.Command("kubectl", "delete", "ips", "--all", "--all-namespaces")
-		_, _ = utils.Run(cmd)
-
-		By("removing all zones")
-		cmd = exec.Command("kubectl", "delete", "zones", "--all", "--all-namespaces")
-		_, _ = utils.Run(cmd)
-
-		By("removing all accounts")
-		cmd = exec.Command("kubectl", "delete", "accounts", "--all", "--all-namespaces")
-		_, _ = utils.Run(cmd)
-
-		By("removing manager namespace")
-		cmd = exec.Command("kubectl", "delete", "ns", namespace)
-		_, _ = utils.Run(cmd)
-	})
-
 	Context("Operator", func() {
 		It("should run successfully", func() {
 			var controllerPodName string
 			var err error
 
-			// projectimage stores the name of the image used in the example
-			projectimage := "containeroo/cloudflare-operator:test"
-
-			By("building the manager(Operator) image")
-			cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", projectimage))
-			_, err = utils.Run(cmd)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
-
-			By("loading the the manager(Operator) image on Kind")
-			err = utils.LoadImageToKindClusterWithName(projectimage)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
-
-			By("installing CRDs")
-			cmd = exec.Command("make", "install")
-			_, err = utils.Run(cmd)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+			projectimage := os.Getenv("E2E_MANAGER_IMAGE")
+			var cmd *exec.Cmd
 
 			By("deploying the controller-manager")
 			cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", projectimage))
@@ -128,12 +67,17 @@ var _ = Describe("controller", Ordered, func() {
 			By("installing Gateway API CRDs")
 			cmd = exec.Command(
 				"kubectl",
-				"apply",
+				"apply", "--server-side",
 				"-f",
-				"https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.1/standard-install.yaml",
+				os.Getenv("E2E_GATEWAY_CRDS"),
 			)
 			_, err = utils.Run(cmd)
 			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+
+			cmd = exec.Command("kubectl", "-n", namespace, "set", "env", "deployment/cloudflare-operator-controller-manager",
+				"CLOUDFLARE_BASE_URL=http://cloudflare-fixture:8080/")
+			_, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
 
 			By("enabling gateway-api feature flag")
 			cmd = exec.Command(
@@ -198,8 +142,7 @@ var _ = Describe("controller", Ordered, func() {
 	})
 
 	It("should reconcile account", func() {
-		command := "envsubst < config/samples/cloudflareoperatorio_v1_account.yaml | kubectl apply -f -"
-		cmd := exec.Command("sh", "-c", command)
+		cmd := exec.Command("kubectl", "apply", "-f", "config/samples/cloudflareoperatorio_v1_account.yaml")
 		_, err := utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -380,4 +323,12 @@ var _ = Describe("controller", Ordered, func() {
 		Eventually(utils.VerifyDNSRecordAbsent, time.Minute, time.Second).
 			WithArguments("grpc-containeroo-test-org-8284ab5a8a398795").Should(Succeed())
 	})
+	It("retains CRDs, records and account credentials when the operator is undeployed", func() {
+		_, err := utils.Run(exec.Command("make", "undeploy"))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = utils.Run(exec.Command("kubectl", "-n", namespace, "get", "-o", "name",
+			"crd/dnsrecords.cloudflare-operator.io", "dnsrecord/dnsrecord-sample", "secret/api-token-sample"))
+		Expect(err).NotTo(HaveOccurred())
+	})
+
 })

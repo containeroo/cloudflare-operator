@@ -337,7 +337,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "exemplar": true,
-          "expr": "count(cloudflare_operator_dns_record_status > 0)\n",
+          "expr": "count(cloudflare_operator_dns_record_status == 1) or vector(0)",
           "interval": "",
           "legendFormat": "",
           "refId": "A"

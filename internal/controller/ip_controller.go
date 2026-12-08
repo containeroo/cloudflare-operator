@@ -36,36 +36,35 @@ import (
 	intconditions "github.com/containeroo/cloudflare-operator/internal/conditions"
 	"github.com/containeroo/cloudflare-operator/internal/metrics"
 	intpredicates "github.com/containeroo/cloudflare-operator/internal/predicates"
-	"github.com/fluxcd/pkg/runtime/patch"
 	"github.com/itchyny/gojq"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apierrutil "k8s.io/apimachinery/pkg/util/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // IPReconciler reconciles a IP object
 type IPReconciler struct {
 	client.Client
+	secretReader client.Reader
 
 	HTTPClientTimeout        time.Duration
 	DefaultReconcileInterval time.Duration
 
 	RetryInterval time.Duration
+	transport     http.RoundTripper
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *IPReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.secretReader = mgr.GetAPIReader()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&cloudflareoperatoriov1.IP{}, builder.WithPredicates(intpredicates.ResourceChanged{})).
 		Complete(r)
 }
 
-// +kubebuilder:rbac:groups=cloudflare-operator.io,resources=ips,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=cloudflare-operator.io,resources=ips,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=cloudflare-operator.io,resources=ips/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=cloudflare-operator.io,resources=ips/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
@@ -75,35 +74,20 @@ func (r *IPReconciler) SetupWithManager(mgr ctrl.Manager) error {
 func (r *IPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	ip := &cloudflareoperatoriov1.IP{}
 	if err := r.Get(ctx, req.NamespacedName, ip); err != nil {
+		if apierrors.IsNotFound(err) {
+			metrics.IpFailureCounter.Forget(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	patchHelper := patch.NewSerialPatcher(ip, r.Client)
-
-	defer func() {
-		patchOpts := []patch.Option{}
-
-		if errors.Is(retErr, reconcile.TerminalError(nil)) || (retErr == nil && result.RequeueAfter <= 0) {
-			patchOpts = append(patchOpts, patch.WithStatusObservedGeneration{})
-		}
-
-		if err := patchHelper.Patch(ctx, ip, patchOpts...); err != nil {
-			if !ip.DeletionTimestamp.IsZero() {
-				err = apierrutil.FilterOut(err, func(e error) bool { return apierrors.IsNotFound(e) })
-			}
-			retErr = apierrutil.Reduce(apierrutil.NewAggregate([]error{retErr, err}))
-		}
-	}()
-
+	// Older releases added a finalizer for in-process metrics.
+	if changed, err := setFinalizer(ctx, r.Client, ip, false); changed || err != nil {
+		return ctrl.Result{RequeueAfter: time.Second}, err
+	}
 	if !ip.DeletionTimestamp.IsZero() {
-		r.reconcileDelete(ip)
 		return ctrl.Result{}, nil
 	}
-
-	if !controllerutil.ContainsFinalizer(ip, cloudflareoperatoriov1.CloudflareOperatorFinalizer) {
-		controllerutil.AddFinalizer(ip, cloudflareoperatoriov1.CloudflareOperatorFinalizer)
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	}
+	defer persistStatus(ctx, r.Client, ip.DeepCopy(), ip, &retErr)
 
 	return r.reconcileIP(ctx, ip), nil
 }
@@ -130,6 +114,9 @@ func (r *IPReconciler) reconcileIP(ctx context.Context, ip *cloudflareoperatorio
 			intconditions.MarkFalse(ip, err)
 			return ctrl.Result{RequeueAfter: r.RetryInterval}
 		}
+	default:
+		intconditions.MarkFalse(ip, errors.New("IP type must be static or dynamic"))
+		return ctrl.Result{}
 	}
 
 	ip.Status.Address = resolvedAddress
@@ -188,119 +175,148 @@ func (r *IPReconciler) handleDynamic(ctx context.Context, ip *cloudflareoperator
 	return "", 0, errors.New("IP sources are required for dynamic IPs")
 }
 
-// getIPSource returns the IP gathered from the IPSource
+const (
+	maxIPSourceBytes        = 1 << 20
+	sourceURLAnnotation     = "cloudflare-operator.io/ip-source-url"
+	sourceHeadersAnnotation = "cloudflare-operator.io/ip-source-headers"
+)
+
+// Reuse connection pools across reconciles. The insecure pool is used only for
+// explicitly configured sources that do not receive Secret-backed headers.
+var insecureSourceTransport = &http.Transport{
+	Proxy:               http.ProxyFromEnvironment,
+	MaxIdleConns:        100,
+	IdleConnTimeout:     90 * time.Second,
+	TLSHandshakeTimeout: 10 * time.Second,
+	TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+}
+
 func (r *IPReconciler) getIPSource(ctx context.Context, source cloudflareoperatoriov1.IPSpecIPSources) (string, error) {
-	log := ctrl.LoggerFrom(ctx)
+	parsed, err := url.Parse(source.URL)
+	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return "", errors.New("IP source URL must be an absolute http or https URL")
+	}
+	timeout := r.HTTPClientTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
-	parsedURL, err := url.Parse(source.URL)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse URL %s: %s", source.URL, err)
-	}
-	if !parsedURL.IsAbs() || parsedURL.Host == "" {
-		return "", fmt.Errorf("IP source URL %q must be an absolute http or https URL", source.URL)
-	}
-	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
-		return "", fmt.Errorf("IP source URL %q must use http or https", source.URL)
-	}
-
-	tr := http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: source.InsecureSkipVerify},
-		Proxy:           http.ProxyFromEnvironment,
-	}
-	httpClient := &http.Client{Transport: &tr}
 	req, err := http.NewRequestWithContext(ctx, source.RequestMethod, source.URL, bytes.NewBufferString(source.RequestBody))
 	if err != nil {
-		return "", fmt.Errorf("failed to create request: %s", err)
+		return "", errors.New("invalid IP source request")
 	}
-
 	if source.RequestHeaders != nil {
-		var requestHeaders map[string]string
-		if err := json.Unmarshal(source.RequestHeaders.Raw, &requestHeaders); err != nil {
-			return "", fmt.Errorf("failed to unmarshal request headers: %s", err)
+		var headers map[string]string
+		if err := json.Unmarshal(source.RequestHeaders.Raw, &headers); err != nil {
+			return "", errors.New("IP source request headers must be a map of strings")
 		}
-
-		for key, value := range requestHeaders {
-			req.Header.Add(key, value)
-		}
-	}
-
-	if source.RequestHeadersSecretRef.Name != "" {
-		secret := &corev1.Secret{}
-		if err := r.Get(ctx, client.ObjectKey{
-			Name:      source.RequestHeadersSecretRef.Name,
-			Namespace: source.RequestHeadersSecretRef.Namespace,
-		}, secret); err != nil {
-			return "", fmt.Errorf("failed to get secret %s: %s", source.RequestHeadersSecretRef.Name, err)
-		}
-		for key, value := range secret.Data {
-			req.Header.Add(key, string(value))
+		for key, value := range headers {
+			req.Header.Set(key, value)
 		}
 	}
-
-	httpClient.Timeout = r.HTTPClientTimeout
-	req.Header.Add("User-Agent", "cloudflare-operator")
-
+	httpClient := &http.Client{Transport: r.transport}
+	if source.InsecureSkipVerify {
+		httpClient.Transport = insecureSourceTransport
+	}
+	if ref := source.RequestHeadersSecretRef; ref.Name != "" || ref.Namespace != "" {
+		if parsed.Scheme != "https" || source.InsecureSkipVerify || parsed.User != nil || parsed.Fragment != "" {
+			return "", errors.New("an IP source using a Secret requires verified HTTPS without userinfo or fragments")
+		}
+		if err := r.addSecretHeaders(ctx, req, source); err != nil {
+			return "", err
+		}
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	req.Header.Set("User-Agent", "cloudflare-operator")
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("failed to get IP from %s: %s", source.URL, err)
-	}
-	defer func(Body io.ReadCloser) {
-		if err := Body.Close(); err != nil {
-			log.Error(err, "Failed to close response body")
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
-	}(resp.Body)
-
-	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("failed to get IP from %s: %s", source.URL, resp.Status)
+		return "", errors.New("IP source request failed")
 	}
-	response, err := io.ReadAll(resp.Body)
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "Closing IP source response")
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("IP source returned HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxIPSourceBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("failed to get IP from %s: %s", source.URL, err)
+		return "", errors.New("reading IP source response failed")
 	}
+	if len(body) > maxIPSourceBytes {
+		return "", errors.New("IP source response exceeds 1 MiB")
+	}
+	return extractIPAddress(ctx, body, source)
+}
 
-	extractedIP := string(response)
+func (r *IPReconciler) addSecretHeaders(ctx context.Context, req *http.Request, source cloudflareoperatoriov1.IPSpecIPSources) error {
+	ref := source.RequestHeadersSecretRef
+	if ref.Namespace == "" || ref.Name == "" {
+		return errors.New("requestHeadersSecretRef requires a namespace and name")
+	}
+	secret := &corev1.Secret{}
+	// Read the authorization and the authorized values from the same current Secret.
+	reader := r.secretReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
+		return fmt.Errorf("failed to get IP source header Secret: %w", err)
+	}
+	if secret.Annotations[sourceURLAnnotation] != source.URL {
+		return errors.New("header Secret does not authorize this IP source URL")
+	}
+	for key := range strings.SplitSeq(secret.Annotations[sourceHeadersAnnotation], ",") {
+		key = strings.TrimSpace(key)
+		value, ok := secret.Data[key]
+		if key == "" || !ok {
+			return errors.New("header Secret must list existing header keys in " + sourceHeadersAnnotation)
+		}
+		req.Header.Set(key, string(value))
+	}
+	return nil
+}
+
+func extractIPAddress(ctx context.Context, response []byte, source cloudflareoperatoriov1.IPSpecIPSources) (string, error) {
+	extracted := string(response)
 	if source.ResponseJQFilter != "" {
-		var jsonResponse any
-		if err := json.Unmarshal(response, &jsonResponse); err != nil {
-			return "", fmt.Errorf("failed to get IP from %s: %s", source.URL, err)
+		var input any
+		if err := json.Unmarshal(response, &input); err != nil {
+			return "", errors.New("IP source returned invalid JSON")
 		}
 		jq, err := gojq.Parse(source.ResponseJQFilter)
 		if err != nil {
-			return "", fmt.Errorf("failed to parse jq filter %s: %s", source.ResponseJQFilter, err)
+			return "", errors.New("invalid IP source jq filter")
 		}
-		iter := jq.Run(jsonResponse)
-		result, ok := iter.Next()
+		result, ok := jq.RunWithContext(ctx, input).Next()
 		if !ok {
-			return "", fmt.Errorf("failed to extract IP from %s. jq returned no results", source.URL)
+			return "", errors.New("IP source jq filter returned no results")
 		}
-		extractedIP = fmt.Sprintf("%v", result)
+		if _, failed := result.(error); failed {
+			return "", errors.New("IP source jq filter failed")
+		}
+		extracted = fmt.Sprint(result)
 	}
-
 	if source.PostProcessingRegex != "" {
 		re, err := regexp.Compile(source.PostProcessingRegex)
 		if err != nil {
-			return "", fmt.Errorf("failed to compile regex %s: %s", source.PostProcessingRegex, err)
+			return "", errors.New("invalid IP source regular expression")
 		}
-		match := re.FindStringSubmatch(extractedIP)
-		if match == nil {
-			return "", fmt.Errorf("failed to extract IP from %s. regex returned no matches", source.URL)
-		}
+		match := re.FindStringSubmatch(extracted)
 		if len(match) < 2 {
-			return "", fmt.Errorf("failed to extract IP from %s. regex returned no matches", source.URL)
+			return "", errors.New("IP source regular expression returned no capture")
 		}
-		extractedIP = match[1]
+		extracted = match[1]
 	}
-
-	extractedIP = strings.TrimSpace(extractedIP)
-	if net.ParseIP(extractedIP) == nil {
-		return "", fmt.Errorf("ip from source %s is invalid: %s", source.URL, extractedIP)
+	extracted = strings.TrimSpace(extracted)
+	if net.ParseIP(extracted) == nil {
+		return "", errors.New("IP source response does not contain a valid IP address")
 	}
-
-	return extractedIP, nil
-}
-
-// reconcileDelete reconciles the deletion of the ip
-func (r *IPReconciler) reconcileDelete(ip *cloudflareoperatoriov1.IP) {
-	metrics.IpFailureCounter.DeleteLabelValues(ip.Name, ip.Spec.Type)
-	controllerutil.RemoveFinalizer(ip, cloudflareoperatoriov1.CloudflareOperatorFinalizer)
+	return extracted, nil
 }

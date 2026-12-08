@@ -22,304 +22,74 @@ import (
 	. "github.com/onsi/gomega"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	cloudflareoperatoriov1 "github.com/containeroo/cloudflare-operator/api/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-const (
-	testAnnotationValue   = "test"
-	testContentAnnotation = "cloudflare-operator.io/content"
-	testGRPCRouteName     = "grpcroute"
-	testHost              = "test.containeroo-test.org"
-	testHTTPRouteName     = "httproute"
-	testIngressName       = "ingress"
-	testNewHost           = "test-new.containeroo-test.org"
-	testTLSRouteName      = "tlsroute"
-)
+func TestDNSHostPredicate(t *testing.T) {
+	p := DNSHostPredicate{}
+	for _, tc := range []struct {
+		kind  string
+		owner func(string) client.Object
+	}{
+		{"Ingress", func(host string) client.Object {
+			return &networkingv1.Ingress{Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: host}}}}
+		}},
+		{"HTTPRoute", func(host string) client.Object {
+			return &gatewayv1.HTTPRoute{Spec: gatewayv1.HTTPRouteSpec{Hostnames: []gatewayv1.Hostname{gatewayv1.Hostname(host)}}}
+		}},
+		{"TLSRoute", func(host string) client.Object {
+			return &gatewayv1.TLSRoute{Spec: gatewayv1.TLSRouteSpec{Hostnames: []gatewayv1.Hostname{gatewayv1.Hostname(host)}}}
+		}},
+		{"GRPCRoute", func(host string) client.Object {
+			return &gatewayv1.GRPCRoute{Spec: gatewayv1.GRPCRouteSpec{Hostnames: []gatewayv1.Hostname{gatewayv1.Hostname(host)}}}
+		}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			g := NewWithT(t)
+			const content = "cloudflare-operator.io/content"
+			old := tc.owner("example.org")
+			g.Expect(p.Create(event.CreateEvent{Object: old})).To(BeFalse())
+			old.SetAnnotations(map[string]string{content: "192.0.2.1"})
+			g.Expect(p.Create(event.CreateEvent{Object: old})).To(BeTrue())
+			for _, change := range []struct {
+				host        string
+				annotations map[string]string
+				want        bool
+			}{
+				{"other.example.org", old.GetAnnotations(), true},
+				{"example.org", map[string]string{content: "192.0.2.2"}, true},
+				{"example.org", nil, true},
+				{"EXAMPLE.org.", map[string]string{content: "192.0.2.1", "unrelated": "change"}, false},
+			} {
+				next := tc.owner(change.host)
+				next.SetAnnotations(change.annotations)
+				g.Expect(p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: next})).To(Equal(change.want))
+			}
+		})
+	}
+}
 
-func TestPredicate(t *testing.T) {
-	predicate := DNSFromIngressPredicate{}
+func TestIPAddressChangedPredicate(t *testing.T) {
+	g := NewWithT(t)
 
-	t.Run("create ingress annotation predicate with no annotations", func(t *testing.T) {
-		g := NewWithT(t)
+	oldIP := &cloudflareoperatoriov1.IP{
+		Status: cloudflareoperatoriov1.IPStatus{
+			Address: "1.1.1.1",
+		},
+	}
 
-		ingress := &networkingv1.Ingress{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testIngressName,
-			},
-		}
+	newIP := &cloudflareoperatoriov1.IP{
+		Status: cloudflareoperatoriov1.IPStatus{
+			Address: "2.2.2.2",
+		},
+	}
 
-		result := predicate.Create(event.CreateEvent{Object: ingress})
+	predicate := IPAddressChangedPredicate{}
+	result := predicate.Update(event.UpdateEvent{ObjectOld: oldIP, ObjectNew: newIP})
 
-		g.Expect(result).To(BeFalse())
-	})
-
-	t.Run("create ingress annotation predicate with annotation", func(t *testing.T) {
-		g := NewWithT(t)
-
-		ingress := &networkingv1.Ingress{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testIngressName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-		}
-
-		predicate := DNSFromIngressPredicate{}
-		result := predicate.Create(event.CreateEvent{Object: ingress})
-
-		g.Expect(result).To(BeTrue())
-	})
-
-	t.Run("update ingress annotation predicate with content annotation", func(t *testing.T) {
-		g := NewWithT(t)
-
-		oldIngress := &networkingv1.Ingress{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testIngressName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-			Spec: networkingv1.IngressSpec{
-				Rules: []networkingv1.IngressRule{{
-					Host: testHost,
-				}},
-			},
-		}
-
-		newIngress := &networkingv1.Ingress{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testIngressName,
-				Annotations: map[string]string{
-					testContentAnnotation: "new-test",
-				},
-			},
-			Spec: networkingv1.IngressSpec{
-				Rules: []networkingv1.IngressRule{{
-					Host: testHost,
-				}},
-			},
-		}
-
-		predicate := DNSFromIngressPredicate{}
-		result := predicate.Update(event.UpdateEvent{ObjectOld: oldIngress, ObjectNew: newIngress})
-
-		g.Expect(result).To(BeTrue())
-	})
-
-	t.Run("update ingress rules predicate", func(t *testing.T) {
-		g := NewWithT(t)
-
-		oldIngress := &networkingv1.Ingress{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testIngressName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-			Spec: networkingv1.IngressSpec{
-				Rules: []networkingv1.IngressRule{{
-					Host: testHost,
-				}},
-			},
-		}
-
-		newIngress := &networkingv1.Ingress{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testIngressName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-			Spec: networkingv1.IngressSpec{
-				Rules: []networkingv1.IngressRule{{
-					Host: testNewHost,
-				}},
-			},
-		}
-
-		predicate := DNSFromIngressPredicate{}
-		result := predicate.Update(event.UpdateEvent{ObjectOld: oldIngress, ObjectNew: newIngress})
-
-		g.Expect(result).To(BeTrue())
-	})
-
-	t.Run("create httproute annotation predicate with annotation", func(t *testing.T) {
-		g := NewWithT(t)
-
-		httpRoute := &gatewayv1.HTTPRoute{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testHTTPRouteName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-		}
-
-		predicate := DNSFromHTTPRoutePredicate{}
-		result := predicate.Create(event.CreateEvent{Object: httpRoute})
-
-		g.Expect(result).To(BeTrue())
-	})
-
-	t.Run("update httproute hostname predicate", func(t *testing.T) {
-		g := NewWithT(t)
-
-		oldHTTPRoute := &gatewayv1.HTTPRoute{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testHTTPRouteName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-			Spec: gatewayv1.HTTPRouteSpec{
-				Hostnames: []gatewayv1.Hostname{testHost},
-			},
-		}
-
-		newHTTPRoute := &gatewayv1.HTTPRoute{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testHTTPRouteName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-			Spec: gatewayv1.HTTPRouteSpec{
-				Hostnames: []gatewayv1.Hostname{testNewHost},
-			},
-		}
-
-		predicate := DNSFromHTTPRoutePredicate{}
-		result := predicate.Update(event.UpdateEvent{ObjectOld: oldHTTPRoute, ObjectNew: newHTTPRoute})
-
-		g.Expect(result).To(BeTrue())
-	})
-
-	t.Run("create tlsroute annotation predicate with annotation", func(t *testing.T) {
-		g := NewWithT(t)
-
-		tlsRoute := &gatewayv1.TLSRoute{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testTLSRouteName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-		}
-
-		predicate := DNSFromTLSRoutePredicate{}
-		result := predicate.Create(event.CreateEvent{Object: tlsRoute})
-
-		g.Expect(result).To(BeTrue())
-	})
-
-	t.Run("update tlsroute hostname predicate", func(t *testing.T) {
-		g := NewWithT(t)
-
-		oldTLSRoute := &gatewayv1.TLSRoute{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testTLSRouteName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-			Spec: gatewayv1.TLSRouteSpec{
-				Hostnames: []gatewayv1.Hostname{testHost},
-			},
-		}
-
-		newTLSRoute := &gatewayv1.TLSRoute{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testTLSRouteName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-			Spec: gatewayv1.TLSRouteSpec{
-				Hostnames: []gatewayv1.Hostname{testNewHost},
-			},
-		}
-
-		predicate := DNSFromTLSRoutePredicate{}
-		result := predicate.Update(event.UpdateEvent{ObjectOld: oldTLSRoute, ObjectNew: newTLSRoute})
-
-		g.Expect(result).To(BeTrue())
-	})
-
-	t.Run("create grpcroute annotation predicate with annotation", func(t *testing.T) {
-		g := NewWithT(t)
-
-		grpcRoute := &gatewayv1.GRPCRoute{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testGRPCRouteName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-		}
-
-		predicate := DNSFromGRPCRoutePredicate{}
-		result := predicate.Create(event.CreateEvent{Object: grpcRoute})
-
-		g.Expect(result).To(BeTrue())
-	})
-
-	t.Run("update grpcroute hostname predicate", func(t *testing.T) {
-		g := NewWithT(t)
-
-		oldGRPCRoute := &gatewayv1.GRPCRoute{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testGRPCRouteName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-			Spec: gatewayv1.GRPCRouteSpec{
-				Hostnames: []gatewayv1.Hostname{testHost},
-			},
-		}
-
-		newGRPCRoute := &gatewayv1.GRPCRoute{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: testGRPCRouteName,
-				Annotations: map[string]string{
-					testContentAnnotation: testAnnotationValue,
-				},
-			},
-			Spec: gatewayv1.GRPCRouteSpec{
-				Hostnames: []gatewayv1.Hostname{testNewHost},
-			},
-		}
-
-		predicate := DNSFromGRPCRoutePredicate{}
-		result := predicate.Update(event.UpdateEvent{ObjectOld: oldGRPCRoute, ObjectNew: newGRPCRoute})
-
-		g.Expect(result).To(BeTrue())
-	})
-
-	t.Run("update ip dnsrecord predicate", func(t *testing.T) {
-		g := NewWithT(t)
-
-		oldIP := &cloudflareoperatoriov1.IP{
-			Status: cloudflareoperatoriov1.IPStatus{
-				Address: "1.1.1.1",
-			},
-		}
-
-		newIP := &cloudflareoperatoriov1.IP{
-			Status: cloudflareoperatoriov1.IPStatus{
-				Address: "2.2.2.2",
-			},
-		}
-
-		predicate := IPAddressChangedPredicate{}
-		result := predicate.Update(event.UpdateEvent{ObjectOld: oldIP, ObjectNew: newIP})
-
-		g.Expect(result).To(BeTrue())
-	})
+	g.Expect(result).To(BeTrue())
 }

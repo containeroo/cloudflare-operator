@@ -104,8 +104,3 @@ func cloudflareTokenForAccount(ctx context.Context, kubeClient client.Client, ac
 
 	return token, nil
 }
-
-func accountMatchesSecret(account *cloudflareoperatoriov1.Account, secret client.ObjectKey) bool {
-	return account.Spec.ApiToken.SecretRef.Name == secret.Name &&
-		account.Spec.ApiToken.SecretRef.Namespace == secret.Namespace
-}

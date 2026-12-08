@@ -22,10 +22,8 @@ import (
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 
-	"github.com/fluxcd/pkg/runtime/patch"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -37,7 +35,6 @@ import (
 	"github.com/containeroo/cloudflare-operator/internal/metrics"
 	intpredicates "github.com/containeroo/cloudflare-operator/internal/predicates"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apierrutil "k8s.io/apimachinery/pkg/util/errors"
 )
 
 // AccountReconciler reconciles an Account object
@@ -47,17 +44,25 @@ type AccountReconciler struct {
 	RetryInterval time.Duration
 }
 
+const accountSecretIndex = ".spec.apiToken.secretRef"
+
 var errWaitForAccount = errors.New("must wait for account")
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *AccountReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &cloudflareoperatoriov1.Account{}, accountSecretIndex, func(o client.Object) []string {
+		ref := o.(*cloudflareoperatoriov1.Account).Spec.ApiToken.SecretRef
+		return []string{client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}.String()}
+	}); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&cloudflareoperatoriov1.Account{}, builder.WithPredicates(intpredicates.ResourceChanged{})).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.requestsForSecretChange)).
 		Complete(r)
 }
 
-// +kubebuilder:rbac:groups=cloudflare-operator.io,resources=accounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=cloudflare-operator.io,resources=accounts,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=cloudflare-operator.io,resources=accounts/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=cloudflare-operator.io,resources=accounts/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
@@ -67,35 +72,20 @@ func (r *AccountReconciler) SetupWithManager(mgr ctrl.Manager) error {
 func (r *AccountReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	account := &cloudflareoperatoriov1.Account{}
 	if err := r.Get(ctx, req.NamespacedName, account); err != nil {
+		if apierrors.IsNotFound(err) {
+			metrics.AccountFailureCounter.DeleteLabelValues(req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	patchHelper := patch.NewSerialPatcher(account, r.Client)
-
-	defer func() {
-		patchOpts := []patch.Option{}
-
-		if errors.Is(retErr, reconcile.TerminalError(nil)) || (retErr == nil && result.RequeueAfter <= 0) {
-			patchOpts = append(patchOpts, patch.WithStatusObservedGeneration{})
-		}
-
-		if err := patchHelper.Patch(ctx, account, patchOpts...); err != nil {
-			if !account.DeletionTimestamp.IsZero() {
-				err = apierrutil.FilterOut(err, func(e error) bool { return apierrors.IsNotFound(e) })
-			}
-			retErr = apierrutil.Reduce(apierrutil.NewAggregate([]error{retErr, err}))
-		}
-	}()
-
+	// Older releases added a finalizer for in-process metrics.
+	if changed, err := setFinalizer(ctx, r.Client, account, false); changed || err != nil {
+		return ctrl.Result{RequeueAfter: time.Second}, err
+	}
 	if !account.DeletionTimestamp.IsZero() {
-		r.reconcileDelete(account)
 		return ctrl.Result{}, nil
 	}
-
-	if !controllerutil.ContainsFinalizer(account, cloudflareoperatoriov1.CloudflareOperatorFinalizer) {
-		controllerutil.AddFinalizer(account, cloudflareoperatoriov1.CloudflareOperatorFinalizer)
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	}
+	defer persistStatus(ctx, r.Client, account.DeepCopy(), account, &retErr)
 
 	return r.reconcileAccount(ctx, account)
 }
@@ -125,26 +115,18 @@ func (r *AccountReconciler) reconcileAccount(ctx context.Context, account *cloud
 	return ctrl.Result{RequeueAfter: positiveInterval(account.Spec.Interval.Duration)}, nil
 }
 
-// reconcileDelete reconciles the deletion of the account
-func (r *AccountReconciler) reconcileDelete(account *cloudflareoperatoriov1.Account) {
-	metrics.AccountFailureCounter.DeleteLabelValues(account.Name)
-	controllerutil.RemoveFinalizer(account, cloudflareoperatoriov1.CloudflareOperatorFinalizer)
-}
-
 func (r *AccountReconciler) requestsForSecretChange(ctx context.Context, o client.Object) []reconcile.Request {
 	secret := client.ObjectKeyFromObject(o)
 
 	var accounts cloudflareoperatoriov1.AccountList
-	if err := r.List(ctx, &accounts); err != nil {
+	if err := r.List(ctx, &accounts, client.MatchingFields{accountSecretIndex: secret.String()}); err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "failed to list Accounts for secret change")
 		return nil
 	}
 
 	reqs := make([]reconcile.Request, 0, len(accounts.Items))
 	for i := range accounts.Items {
-		if !accountMatchesSecret(&accounts.Items[i], secret) {
-			continue
-		}
+
 		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&accounts.Items[i])})
 	}
 

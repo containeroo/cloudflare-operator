@@ -1,2 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: cloudflare-operator-system
 resources:
+- ../default
 - monitor.yaml
+- metrics_reader.yaml
+patches:
+- path: cert_metrics_manager_patch.yaml
+  target:
+    kind: Deployment
+    name: cloudflare-operator-controller-manager

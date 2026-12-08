@@ -41,7 +41,7 @@ type IngressReconciler struct {
 // SetupWithManager sets up the controller with the Manager.
 func (r *IngressReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&networkingv1.Ingress{}, builder.WithPredicates(intpredicates.DNSFromIngressPredicate{})).
+		For(&networkingv1.Ingress{}, builder.WithPredicates(intpredicates.DNSHostPredicate{})).
 		Owns(&cloudflareoperatoriov1.DNSRecord{}, builder.MatchEveryOwner).
 		Complete(r)
 }
@@ -63,16 +63,5 @@ func (r *IngressReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		RetryInterval:            r.RetryInterval,
 		DefaultReconcileInterval: r.DefaultReconcileInterval,
 	}
-	return hostReconciler.Reconcile(ctx, ingress, ingress.GetAnnotations(), r.getIngressHosts(ingress))
-}
-
-// getIngressHosts returns a map of hosts from the ingress rules
-func (r *IngressReconciler) getIngressHosts(ingress *networkingv1.Ingress) map[string]struct{} {
-	hosts := make(map[string]struct{})
-	for _, rule := range ingress.Spec.Rules {
-		if rule.Host != "" {
-			hosts[rule.Host] = struct{}{}
-		}
-	}
-	return hosts
+	return hostReconciler.Reconcile(ctx, ingress, ingress.GetAnnotations(), intpredicates.Hostnames(ingress))
 }

@@ -35,6 +35,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -62,6 +63,8 @@ func init() {
 func main() {
 	var (
 		metricsAddr                   string
+		metricsCertPath               string
+		requireNamespacePolicy        bool
 		enableLeaderElection          bool
 		probeAddr                     string
 		secureMetrics                 bool
@@ -77,8 +80,12 @@ func main() {
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
+	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
+		"Directory containing tls.crt and tls.key for the HTTPS metrics endpoint")
+	flag.BoolVar(&requireNamespacePolicy, "require-zone-namespace-policy", false,
+		"Only reconcile DNS records in zones with an explicit allowedNamespaces policy")
 	flag.BoolVar(&secureMetrics, "metrics-secure", false,
-		"If set the metrics endpoint is served securely")
+		"Serve metrics over HTTPS with Kubernetes token authentication and authorization")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.DurationVar(&ipReconcilerHTTPClientTimeout, "ip-reconciler-http-client-timeout", 10*time.Second,
@@ -120,13 +127,19 @@ func main() {
 		TLSOpts: tlsOpts,
 	})
 
+	metricsOptions := metricsserver.Options{
+		BindAddress:   metricsAddr,
+		SecureServing: secureMetrics,
+		CertDir:       metricsCertPath,
+		TLSOpts:       tlsOpts,
+	}
+	if secureMetrics {
+		metricsOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
+	}
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme: scheme,
-		Metrics: metricsserver.Options{
-			BindAddress:   metricsAddr,
-			SecureServing: secureMetrics,
-			TLSOpts:       tlsOpts,
-		},
+		Scheme:                        scheme,
+		Metrics:                       metricsOptions,
 		WebhookServer:                 webhookServer,
 		HealthProbeBindAddress:        probeAddr,
 		LeaderElection:                enableLeaderElection,
@@ -226,8 +239,9 @@ func main() {
 		}
 	}
 	if err = (&controller.DNSRecordReconciler{
-		Client:        mgr.GetClient(),
-		RetryInterval: retryInterval,
+		RequireNamespacePolicy: requireNamespacePolicy,
+		Client:                 mgr.GetClient(),
+		RetryInterval:          retryInterval,
 	}).SetupWithManager(ctx, mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "DNSRecord")
 		os.Exit(1)

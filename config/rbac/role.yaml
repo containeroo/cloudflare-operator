@@ -16,16 +16,12 @@ rules:
   - cloudflare-operator.io
   resources:
   - accounts
-  - dnsrecords
   - ips
   - zones
   verbs:
-  - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - cloudflare-operator.io
@@ -47,6 +43,18 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - cloudflare-operator.io
+  resources:
+  - dnsrecords
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - gateway.networking.k8s.io
   resources:

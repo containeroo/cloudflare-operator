@@ -21,6 +21,7 @@ import (
 	"github.com/containeroo/cloudflare-operator/internal/metrics"
 	"github.com/fluxcd/pkg/runtime/conditions"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // SetCondition updates the Kubernetes condition status dynamically
@@ -50,13 +51,13 @@ func updateMetrics(to conditions.Setter, status metav1.ConditionStatus) {
 		metrics.AccountFailureCounter.WithLabelValues(o.Name).Set(value)
 
 	case *cloudflareoperatoriov1.Zone:
-		metrics.ZoneFailureCounter.WithLabelValues(o.Name, o.Spec.Name).Set(value)
+		metrics.ZoneFailureCounter.SetStatus(client.ObjectKeyFromObject(o), o.Spec.Name, value)
 
 	case *cloudflareoperatoriov1.IP:
-		metrics.IpFailureCounter.WithLabelValues(o.Name, o.Spec.Type).Set(value)
+		metrics.IpFailureCounter.SetStatus(client.ObjectKeyFromObject(o), o.Spec.Type, value)
 
 	case *cloudflareoperatoriov1.DNSRecord:
-		metrics.DnsRecordFailureCounter.WithLabelValues(o.Namespace, o.Name, o.Spec.Name).Set(value)
+		metrics.DnsRecordFailureCounter.SetStatus(client.ObjectKeyFromObject(o), o.Spec.Name, value)
 	}
 }
 

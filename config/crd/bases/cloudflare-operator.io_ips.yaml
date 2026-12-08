@@ -47,7 +47,7 @@ spec:
           metadata:
             type: object
           spec:
-            description: IPSpec defines the desired state of IP
+            description: IPSpec defines the desired state of IP.
             properties:
               address:
                 description: IP address (omit if type is dynamic)
@@ -82,7 +82,8 @@ spec:
                     requestHeadersSecretRef:
                       description: |-
                         RequestHeadersSecretRef is a secret reference to the headers to be sent to the URL (e.g. for authentication)
-                        where the key is the header name and the value is the header value
+                        The Secret must authorize the exact HTTPS destination in cloudflare-operator.io/ip-source-url
+                        and list the permitted header keys in cloudflare-operator.io/ip-source-headers.
                       properties:
                         name:
                           description: name is unique within a namespace to reference
@@ -108,7 +109,10 @@ spec:
                       type: string
                     url:
                       description: URL of the IP source (e.g. https://checkip.amazonaws.com)
+                      minLength: 1
                       type: string
+                  required:
+                  - url
                   type: object
                 type: array
               type:
@@ -119,6 +123,13 @@ spec:
                 - dynamic
                 type: string
             type: object
+            x-kubernetes-validations:
+            - message: static IPs require an address
+              rule: self.type != 'static' || (has(self.address) && size(self.address)
+                > 0)
+            - message: dynamic IPs require at least one source
+              rule: self.type != 'dynamic' || (has(self.ipSources) && size(self.ipSources)
+                > 0)
           status:
             description: IPStatus defines the observed state of IP
             properties:
@@ -187,6 +198,8 @@ spec:
                   type: object
                 type: array
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true

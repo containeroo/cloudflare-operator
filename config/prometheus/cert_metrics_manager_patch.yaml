@@ -1,0 +1,20 @@
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --metrics-cert-path=/var/run/metrics/tls
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts
+  value:
+  - name: metrics-certs
+    mountPath: /var/run/metrics/tls
+    readOnly: true
+- op: add
+  path: /spec/template/spec/volumes
+  value:
+  - name: metrics-certs
+    secret:
+      secretName: metrics-server-cert
+      items:
+      - key: tls.crt
+        path: tls.crt
+      - key: tls.key
+        path: tls.key

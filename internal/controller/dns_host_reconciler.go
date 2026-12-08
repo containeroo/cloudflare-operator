@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -35,6 +36,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
+
+const managedByLabel = "app.kubernetes.io/managed-by"
+const operatorName = "cloudflare-operator"
 
 // DNSHostReconciler reconciles DNSRecords for a host-based resource (Ingress, HTTPRoute, TLSRoute, GRPCRoute, ...)
 type DNSHostReconciler struct {
@@ -59,76 +63,86 @@ func (r *DNSHostReconciler) Reconcile(ctx context.Context, owner client.Object, 
 		return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
 	}
 
-	if annotations["cloudflare-operator.io/content"] == "" && annotations["cloudflare-operator.io/ip-ref"] == "" {
-		for _, record := range dnsRecords.Items {
-			if err := r.releaseDNSRecord(ctx, owner, &record); err != nil {
-				return ctrl.Result{}, err
-			}
+	desired := make(map[string]struct{}, len(hosts))
+	if annotations["cloudflare-operator.io/content"] != "" || annotations["cloudflare-operator.io/ip-ref"] != "" {
+		for host := range hosts {
+			desired[canonicalDNSName(host)] = struct{}{}
 		}
-
-		return ctrl.Result{}, nil
 	}
+	spec := parseDNSAnnotations(annotations, r.DefaultReconcileInterval)
 
-	normalizedHosts := make(map[string]struct{}, len(hosts))
-	for host := range hosts {
-		normalizedHosts[canonicalDNSName(host)] = struct{}{}
-	}
-	hosts = normalizedHosts
-	dnsRecordSpec := parseDNSAnnotations(annotations, r.DefaultReconcileInterval)
-	existingRecords := make(map[string]cloudflareoperatoriov1.DNSRecord)
-	for _, record := range dnsRecords.Items {
-		existingRecords[canonicalDNSName(record.Spec.Name)] = record
-	}
-
-	if err := r.reconcileDNSRecords(ctx, owner, dnsRecordSpec, existingRecords, hosts); err != nil {
-		log.Error(err, "Failed to reconcile DNS records")
-		return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
-	}
-
-	return ctrl.Result{}, nil
-}
-
-func (r *DNSHostReconciler) reconcileDNSRecords(ctx context.Context, owner client.Object, dnsRecordSpec cloudflareoperatoriov1.DNSRecordSpec, existingRecords map[string]cloudflareoperatoriov1.DNSRecord, hosts map[string]struct{}) error {
-	for host := range hosts {
-		record, exists := existingRecords[host]
-		dnsRecordSpec.Name = host
-
-		if !exists {
-			if err := r.createDNSRecord(ctx, owner, dnsRecordSpec); err != nil {
-				return fmt.Errorf("failed to create DNSRecord for %s: %w", host, err)
+	matched, used := matchHostRecords(dnsRecords.Items, desired)
+	var errs []error
+	for host := range desired {
+		i, ok := matched[host]
+		spec.Name = host
+		if !ok {
+			if err := r.createDNSRecord(ctx, owner, spec); err != nil {
+				errs = append(errs, fmt.Errorf("create DNSRecord for %s: %w", host, err))
 			}
 			continue
 		}
-
-		if !reflect.DeepEqual(record.Spec, dnsRecordSpec) {
-			if err := r.checkSharedConfiguration(ctx, owner, &record, dnsRecordSpec); err != nil {
-				return err
-			}
-			record.Spec = dnsRecordSpec
-			if err := r.Update(ctx, &record); err != nil {
-				return fmt.Errorf("failed to update DNSRecord for %s: %w", host, err)
+		record := &dnsRecords.Items[i]
+		if reflect.DeepEqual(record.Spec, spec) {
+			continue
+		}
+		if err := r.checkSharedConfiguration(ctx, owner, record, spec); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		record.Spec = spec
+		if err := r.Update(ctx, record); err != nil {
+			errs = append(errs, fmt.Errorf("update DNSRecord for %s: %w", host, err))
+		}
+	}
+	for i := range dnsRecords.Items {
+		if !used[i] {
+			if err := r.releaseDNSRecord(ctx, owner, &dnsRecords.Items[i]); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
+	if err := errors.Join(errs...); err != nil {
+		log.Error(err, "Failed to reconcile DNS records")
+		return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+	}
+	return ctrl.Result{}, nil
+}
 
-	for host, record := range existingRecords {
-		if _, exists := hosts[host]; !exists {
-			if err := r.releaseDNSRecord(ctx, owner, &record); err != nil {
-				return err
-			}
+func matchHostRecords(records []cloudflareoperatoriov1.DNSRecord, desired map[string]struct{}) (map[string]int, map[int]bool) {
+	// Match generated objects by their stable Kubernetes name first. Existing
+	// installations can also have legacy children named without a hash.
+	byName := make(map[string]int, len(records))
+	byHost := make(map[string]int, len(records))
+	for i, record := range records {
+		byName[record.Name] = i
+		byHost[canonicalDNSName(record.Spec.Name)] = i
+	}
+	matched := make(map[string]int, len(desired))
+	used := make(map[int]bool, len(desired))
+	for host := range desired {
+		if i, ok := byName[dnsRecordResourceName(host)]; ok {
+			matched[host], used[i] = i, true
 		}
 	}
-
-	return nil
+	for host := range desired {
+		if _, found := matched[host]; found {
+			continue
+		}
+		if i, ok := byHost[host]; ok && !used[i] {
+			matched[host], used[i] = i, true
+		}
+	}
+	return matched, used
 }
 
 func (r *DNSHostReconciler) createDNSRecord(ctx context.Context, owner client.Object, dnsRecordSpec cloudflareoperatoriov1.DNSRecordSpec) error {
 	var records cloudflareoperatoriov1.DNSRecordList
-	if err := r.List(ctx, &records, client.InNamespace(owner.GetNamespace())); err != nil {
+	if err := r.List(ctx, &records, client.InNamespace(owner.GetNamespace()), client.MatchingLabels{managedByLabel: operatorName}); err != nil {
 		return err
 	}
 	for _, existing := range records.Items {
-		if canonicalDNSName(existing.Spec.Name) != dnsRecordSpec.Name || existing.Labels["app.kubernetes.io/managed-by"] != "cloudflare-operator" {
+		if canonicalDNSName(existing.Spec.Name) != dnsRecordSpec.Name || len(ownerUIDs(&existing)) == 0 {
 			continue
 		}
 		if !existing.DeletionTimestamp.IsZero() {
@@ -142,8 +156,11 @@ func (r *DNSHostReconciler) createDNSRecord(ctx context.Context, owner client.Ob
 		// Convert legacy controller ownership to ordinary references so garbage collection
 		// retains the DNSRecord until every requesting owner is gone.
 		for i := range existing.OwnerReferences {
-			existing.OwnerReferences[i].Controller = nil
-			existing.OwnerReferences[i].BlockOwnerDeletion = nil
+			ref := &existing.OwnerReferences[i]
+			if isHostOwner(*ref) {
+				ref.Controller = nil
+				ref.BlockOwnerDeletion = nil
+			}
 		}
 		if err := controllerutil.SetOwnerReference(owner, &existing, r.Scheme); err != nil {
 			return err
@@ -155,7 +172,7 @@ func (r *DNSHostReconciler) createDNSRecord(ctx context.Context, owner client.Ob
 			Name:      dnsRecordResourceName(dnsRecordSpec.Name),
 			Namespace: owner.GetNamespace(),
 			Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "cloudflare-operator",
+				managedByLabel: operatorName,
 			},
 		},
 		Spec: dnsRecordSpec,
@@ -181,10 +198,32 @@ func dnsRecordResourceName(host string) string {
 	return fmt.Sprintf("%s-%x", prefix, hash[:8])
 }
 
+func isHostOwner(ref metav1.OwnerReference) bool {
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
+	if err != nil {
+		return false
+	}
+	switch gv.Group {
+	case "networking.k8s.io":
+		return ref.Kind == "Ingress"
+	case "gateway.networking.k8s.io":
+		return ref.Kind == "HTTPRoute" || ref.Kind == "TLSRoute" || ref.Kind == "GRPCRoute"
+	default:
+		return false
+	}
+}
+
 func ownerUIDs(obj client.Object) []string {
+	if obj.GetLabels()[managedByLabel] != operatorName {
+		return nil
+	}
 	owners := make([]string, 0, len(obj.GetOwnerReferences()))
 	for _, owner := range obj.GetOwnerReferences() {
-		owners = append(owners, string(owner.UID))
+		if isHostOwner(owner) {
+			owners = append(owners, string(owner.UID))
+		} else if owner.Controller != nil && *owner.Controller {
+			return nil
+		}
 	}
 	return owners
 }
@@ -203,7 +242,7 @@ func (r *DNSHostReconciler) releaseDNSRecord(ctx context.Context, owner client.O
 // A shared record may change only once all remaining owners request the same spec.
 func (r *DNSHostReconciler) checkSharedConfiguration(ctx context.Context, owner client.Object, record *cloudflareoperatoriov1.DNSRecord, desired cloudflareoperatoriov1.DNSRecordSpec) error {
 	for _, ref := range record.OwnerReferences {
-		if ref.UID == owner.GetUID() {
+		if !isHostOwner(ref) || ref.UID == owner.GetUID() {
 			continue
 		}
 		object, err := r.Scheme.New(schema.FromAPIVersionAndKind(ref.APIVersion, ref.Kind))

@@ -23,6 +23,7 @@ import (
 	cloudflareoperatoriov1 "github.com/containeroo/cloudflare-operator/api/v1"
 	. "github.com/onsi/gomega"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -104,4 +105,43 @@ func TestDNSHostReconciler(t *testing.T) {
 			g.Expect(r.Get(ctx, client.ObjectKey{Namespace: testDefaultNamespace, Name: dnsRecordResourceName(testAlternateDNSRecordHost)}, other)).To(Succeed())
 		})
 	}
+}
+
+func TestOwnedHostDriftAndIndependentCleanup(t *testing.T) {
+	g := NewWithT(t)
+	owner := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: "ingress", Namespace: testDefaultNamespace, UID: "owner"}}
+	r := newDNSHostTestReconciler(owner)
+	ctx := t.Context()
+	annotations := map[string]string{testContentAnnotation: testIPv4Address}
+	hosts := map[string]struct{}{testDNSRecordHost: {}, testAlternateDNSRecordHost: {}}
+	_, err := r.Reconcile(ctx, owner, annotations, hosts)
+	g.Expect(err).NotTo(HaveOccurred())
+	key := client.ObjectKey{Namespace: owner.Namespace, Name: dnsRecordResourceName(testDNSRecordHost)}
+	var controlled cloudflareoperatoriov1.DNSRecord
+	g.Expect(r.Get(ctx, key, &controlled)).To(Succeed())
+	controlled.Spec.Name = "drift.example.org"
+	g.Expect(r.Update(ctx, &controlled)).To(Succeed())
+
+	// This name already belongs to a manually managed DNSRecord that happens
+	// to reference the Ingress. It must survive annotation removal and conflicts.
+	collision := controlled.DeepCopy()
+	collision.Name = dnsRecordResourceName("collision.example.org")
+	collision.ResourceVersion = ""
+	collision.Labels = nil
+	collision.Spec.Name = "collision.example.org"
+	collision.Spec.Content = testAlternateIPv4Address
+	g.Expect(r.Create(ctx, collision)).To(Succeed())
+	delete(hosts, testAlternateDNSRecordHost)
+	hosts[collision.Spec.Name] = struct{}{}
+	result, err := r.Reconcile(ctx, owner, annotations, hosts)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(Equal(r.RetryInterval))
+	g.Expect(r.Get(ctx, key, &controlled)).To(Succeed())
+	g.Expect(controlled.Spec.Name).To(Equal(testDNSRecordHost))
+	err = r.Get(ctx, client.ObjectKey{Namespace: owner.Namespace, Name: dnsRecordResourceName(testAlternateDNSRecordHost)}, &controlled)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	_, err = r.Reconcile(ctx, owner, nil, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(collision), collision)).To(Succeed())
+	g.Expect(collision.Spec.Content).To(Equal(testAlternateIPv4Address))
 }

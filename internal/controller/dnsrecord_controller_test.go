@@ -20,8 +20,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
+
+	"github.com/containeroo/cloudflare-operator/test/cloudflarefake"
 
 	"github.com/cloudflare/cloudflare-go/v7/dns"
 	cloudflareoperatoriov1 "github.com/containeroo/cloudflare-operator/api/v1"
@@ -29,14 +30,15 @@ import (
 	. "github.com/onsi/gomega"
 	v1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestDNSRecordReconciler_reconcileDNSRecord(t *testing.T) {
-	if os.Getenv("CF_API_TOKEN") == "" || os.Getenv("CF_ZONE_ID") == "" {
-		t.Skip("requires CF_API_TOKEN and CF_ZONE_ID for live Cloudflare tests")
-	}
-	api := newCloudflareClient(os.Getenv("CF_API_TOKEN"))
+	server := httptest.NewServer(cloudflarefake.New())
+	t.Cleanup(server.Close)
+	t.Setenv("CLOUDFLARE_BASE_URL", server.URL)
+	api := newCloudflareClient("fixture-token")
 	for _, tt := range []struct {
 		name  string
 		ipRef bool
@@ -51,7 +53,7 @@ func TestDNSRecordReconciler_reconcileDNSRecord(t *testing.T) {
 			ctx := t.Context()
 			zone := &cloudflareoperatoriov1.Zone{
 				Spec: cloudflareoperatoriov1.ZoneSpec{Name: "containeroo-test.org"},
-				Status: cloudflareoperatoriov1.ZoneStatus{ID: os.Getenv("CF_ZONE_ID"), Conditions: []metav1.Condition{
+				Status: cloudflareoperatoriov1.ZoneStatus{ID: cloudflarefake.ZoneID, Conditions: []metav1.Condition{
 					*conditions.TrueCondition(cloudflareoperatoriov1.ConditionTypeReady, cloudflareoperatoriov1.ConditionReasonReady, "Zone is ready"),
 				}},
 			}
@@ -63,8 +65,8 @@ func TestDNSRecordReconciler_reconcileDNSRecord(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "ip"},
 				Status:     cloudflareoperatoriov1.IPStatus{Address: testAlternateIPv4Address},
 			}
-			secret, account := newTestAccountObjects(os.Getenv("CF_API_TOKEN"))
-			r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(ip, secret, account).Build()}
+			secret, account := newTestAccountObjects("fixture-token")
+			r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithIndex(&cloudflareoperatoriov1.DNSRecord{}, recordIDIndex, boundIDs).WithObjects(ip, secret, account).Build()}
 			cleanupID := ""
 			t.Cleanup(func() {
 				id := record.Status.RecordID
@@ -87,8 +89,10 @@ func TestDNSRecordReconciler_reconcileDNSRecord(t *testing.T) {
 				g.Expect(err).NotTo(HaveOccurred())
 				cleanupID = existing.ID
 			}
-			_, err := r.reconcileDNSRecord(ctx, record, zone)
-			g.Expect(err).NotTo(HaveOccurred())
+			for range 3 {
+				_, err := r.reconcileDNSRecord(ctx, record, zone)
+				g.Expect(err).NotTo(HaveOccurred())
+			}
 			g.Expect(conditions.IsReady(record)).To(BeTrue())
 			remote, err := getCloudflareDNSRecord(ctx, api, zone.Status.ID, record.Status.RecordID)
 			g.Expect(err).NotTo(HaveOccurred())
@@ -99,7 +103,8 @@ func TestDNSRecordReconciler_reconcileDNSRecord(t *testing.T) {
 			if tt.adopt {
 				g.Expect(record.Status.RecordID).To(Equal(cleanupID))
 			}
-			g.Expect(r.reconcileDelete(ctx, zone, record)).To(Succeed())
+			_, err = r.finalize(ctx, zone, record)
+			g.Expect(err).NotTo(HaveOccurred())
 			_, err = getCloudflareDNSRecord(ctx, api, zone.Status.ID, remote.ID)
 			g.Expect(isCloudflareDNSRecordNotFound(err)).To(BeTrue())
 		})
@@ -119,7 +124,7 @@ func TestCompareDNSRecord(t *testing.T) {
 	}{
 		{name: "equal with default proxied", want: true},
 		{name: "changed record name", change: func(r *dns.RecordResponse) { r.Name = testAlternateDNSRecordHost }},
-		{name: "type", change: func(r *dns.RecordResponse) { r.Type = "AAAA" }},
+		{name: "different record type", change: func(r *dns.RecordResponse) { r.Type = "AAAA" }},
 		{name: "content", change: func(r *dns.RecordResponse) { r.Content = testAlternateIPv4Address }},
 		{name: "ttl", change: func(r *dns.RecordResponse) { r.TTL = 120 }},
 		{name: "proxied", change: func(r *dns.RecordResponse) { r.Proxied = false }},
@@ -189,15 +194,19 @@ func TestFindZoneForDNSRecord(t *testing.T) {
 		},
 	}
 
-	zone := findZoneForDNSRecord("podinfo.tst.example.com", zones)
+	lookup := func(host string) *cloudflareoperatoriov1.Zone {
+		z, _ := selectZone(&cloudflareoperatoriov1.DNSRecord{Spec: cloudflareoperatoriov1.DNSRecordSpec{Name: host}}, zones)
+		return z
+	}
+	zone := lookup("podinfo.tst.example.com")
 	g.Expect(zone).ToNot(BeNil())
 	g.Expect(zone.Spec.Name).To(Equal("tst.example.com"))
 
-	zone = findZoneForDNSRecord("foo.example.com", zones)
+	zone = lookup("foo.example.com")
 	g.Expect(zone).ToNot(BeNil())
 	g.Expect(zone.Spec.Name).To(Equal(regressionZoneName))
 
-	zone = findZoneForDNSRecord("no.match.test", zones)
+	zone = lookup("no.match.test")
 	g.Expect(zone).To(BeNil())
 }
 
@@ -222,11 +231,19 @@ func TestDNSRecordReconciler_reconcileDelete(t *testing.T) {
 		Status: cloudflareoperatoriov1.ZoneStatus{ID: testRemoteZoneID},
 	}
 	record := &cloudflareoperatoriov1.DNSRecord{
-		ObjectMeta: metav1.ObjectMeta{Finalizers: []string{cloudflareoperatoriov1.CloudflareOperatorFinalizer}},
+		ObjectMeta: metav1.ObjectMeta{Name: "legacy", Namespace: testDefaultNamespace, Finalizers: []string{cloudflareoperatoriov1.CloudflareOperatorFinalizer}},
 		Status:     cloudflareoperatoriov1.DNSRecordStatus{RecordID: "record-id"},
 	}
 	// The resolved Zone is supplied by the caller, not looked up in the client.
-	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(secret, account, otherAccount).Build()}
-	g.Expect(r.reconcileDelete(t.Context(), zone, record)).To(Succeed())
+	r := &DNSRecordReconciler{Client: fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(record, secret, account, otherAccount).Build()}
+	result, err := r.finalize(t.Context(), zone, record)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.IsZero()).To(BeFalse())
+	g.Expect(record.Status.ZoneID).To(Equal(zone.Status.ID))
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(record), record)).To(Succeed())
+	record.Status.ZoneID = zone.Status.ID
+	record.Status.AccountName = account.Name
+	_, err = r.finalize(t.Context(), zone, record)
+	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(record.Finalizers).To(BeEmpty())
 }

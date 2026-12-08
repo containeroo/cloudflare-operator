@@ -41,7 +41,7 @@ type TLSRouteReconciler struct {
 // SetupWithManager sets up the controller with the Manager.
 func (r *TLSRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&gatewayv1.TLSRoute{}, builder.WithPredicates(intpredicates.DNSFromTLSRoutePredicate{})).
+		For(&gatewayv1.TLSRoute{}, builder.WithPredicates(intpredicates.DNSHostPredicate{})).
 		Owns(&cloudflareoperatoriov1.DNSRecord{}, builder.MatchEveryOwner).
 		Complete(r)
 }
@@ -63,5 +63,5 @@ func (r *TLSRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		RetryInterval:            r.RetryInterval,
 		DefaultReconcileInterval: r.DefaultReconcileInterval,
 	}
-	return hostReconciler.Reconcile(ctx, tlsRoute, tlsRoute.GetAnnotations(), gatewayHostnamesToHosts(tlsRoute.Spec.Hostnames))
+	return hostReconciler.Reconcile(ctx, tlsRoute, tlsRoute.GetAnnotations(), intpredicates.Hostnames(tlsRoute))
 }
