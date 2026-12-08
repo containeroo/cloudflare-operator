@@ -39,9 +39,9 @@ jobs:
           bin/kustomize build config/prometheus > "$RUNNER_TEMP/monitoring.yaml"
           yq -o=json 'select(.kind == "Deployment").spec.template.spec' "$RUNNER_TEMP/monitoring.yaml" |
             jq -e 'any(.volumes[]; .name == "metrics-certs" and .secret.secretName == "metrics-server-cert") and
-              any(.containers[]; .name == "manager" and
+              any(.containers[] | select(.name == "manager");
                 (.volumeMounts[] | select(.name == "metrics-certs").mountPath) as $path |
-                any(.args[]; . == "--metrics-cert-path=" + $path))'
+                any(.args[]; . == ("--metrics-cert-path=" + $path)))'
           go run ./cmd --help 2>&1 | grep -F -- '-metrics-cert-path'
 
       - name: Run unit tests
