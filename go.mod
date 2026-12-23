@@ -6,7 +6,7 @@ require (
 	github.com/cloudflare/cloudflare-go/v7 v7.16.0
 	github.com/fluxcd/pkg/runtime v0.124.0
 	github.com/itchyny/gojq v0.12.21
-	github.com/onsi/ginkgo/v2 v2.40.0
+	github.com/onsi/ginkgo/v2 v2.40.1
 	github.com/onsi/gomega v1.47.3
 	github.com/prometheus/client_golang v1.25.0
 	k8s.io/api v0.37.4
