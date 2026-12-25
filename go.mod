@@ -7,7 +7,7 @@ require (
 	github.com/fluxcd/pkg/runtime v0.124.0
 	github.com/itchyny/gojq v0.12.21
 	github.com/onsi/ginkgo/v2 v2.40.2
-	github.com/onsi/gomega v1.47.3
+	github.com/onsi/gomega v1.47.5
 	github.com/prometheus/client_golang v1.25.0
 	k8s.io/api v0.37.4
 	k8s.io/apiextensions-apiserver v0.37.4
